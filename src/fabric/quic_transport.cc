@@ -8,7 +8,6 @@
 
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <random>
@@ -350,6 +349,11 @@ namespace moq::fabric {
       , key_file_(std::move(key_file))
       , port_(port)
       , on_accept_(std::move(on_accept))
+      , executor_([this] {
+          if (thread_ != nullptr) {
+              picoquic_wake_up_network_thread(thread_);
+          }
+      })
     {
         uint8_t reset_seed[PICOQUIC_RESET_SECRET_SIZE];
         std::random_device random;
@@ -430,6 +434,7 @@ namespace moq::fabric {
     void QuicEndpoint::Shutdown()
     {
         active_ = false;
+        executor_.Stop();
         if (thread_ != nullptr) {
             picoquic_delete_network_thread(thread_);
             thread_ = nullptr;
@@ -451,31 +456,7 @@ namespace moq::fabric {
 
     void QuicEndpoint::Post(std::function<void()> fn)
     {
-        {
-            std::lock_guard lock(queue_mutex_);
-            queue_.push_back(std::move(fn));
-        }
-        if (thread_ != nullptr) {
-            picoquic_wake_up_network_thread(thread_);
-        }
-    }
-
-    void QuicEndpoint::Drain()
-    {
-        std::vector<std::function<void()>> batch;
-        {
-            std::lock_guard lock(queue_mutex_);
-            batch.swap(queue_);
-        }
-        for (auto& fn : batch) {
-            fn();
-        }
-    }
-
-    bool QuicEndpoint::Posted()
-    {
-        std::lock_guard lock(queue_mutex_);
-        return !queue_.empty();
+        executor_.Post(std::move(fn));
     }
 
     void QuicEndpoint::Run(std::function<void()> fn)
@@ -483,22 +464,7 @@ namespace moq::fabric {
         if (!active_) {
             return;
         }
-        if (OnNetworkThread()) {
-            fn();
-            return;
-        }
-
-        std::mutex mutex;
-        std::condition_variable cv;
-        bool done = false;
-        Post([&] {
-            fn();
-            std::lock_guard lock(mutex);
-            done = true;
-            cv.notify_one();
-        });
-        std::unique_lock lock(mutex);
-        cv.wait(lock, [&] { return done || !active_; });
+        executor_.RunSync(std::move(fn));
     }
 
     void QuicEndpoint::Release(uint64_t id)
@@ -563,7 +529,7 @@ namespace moq::fabric {
             return 0;
         }
         if (cb_mode == picoquic_packet_loop_ready) {
-            endpoint->network_thread_id_ = std::this_thread::get_id();
+            endpoint->executor_.BindToCurrentThread();
             // Poll this queue before each wait. A posted send then runs even when the
             // Windows wait returns a socket event instead of the wake event.
             if (callback_arg != nullptr) {
@@ -574,9 +540,13 @@ namespace moq::fabric {
 
         if (cb_mode == picoquic_packet_loop_wake_up || cb_mode == picoquic_packet_loop_after_receive ||
             cb_mode == picoquic_packet_loop_after_send || cb_mode == picoquic_packet_loop_time_check) {
-            endpoint->Drain();
-            if (cb_mode == picoquic_packet_loop_time_check && callback_arg != nullptr && endpoint->Posted()) {
-                static_cast<packet_loop_time_check_arg_t*>(callback_arg)->delta_t = 0;
+            endpoint->executor_.RunReady();
+            if (cb_mode == picoquic_packet_loop_time_check && callback_arg != nullptr) {
+                auto* time_check = static_cast<packet_loop_time_check_arg_t*>(callback_arg);
+                if (const auto delay = endpoint->executor_.NextDelay();
+                    delay && delay->count() < time_check->delta_t) {
+                    time_check->delta_t = delay->count();
+                }
             }
         }
         return 0;

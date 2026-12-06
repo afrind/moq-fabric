@@ -366,7 +366,7 @@ namespace moq::fabric::examples {
         config.peers = options.peers;
         config.tls_cert_filename = options.cert;
         config.tls_key_filename = options.key;
-        // The check thread sleeps half of this. 2000 is the shortest the library allows.
+        // 2000 is the shortest the library allows.
         config.check_interval_ms = 2000;
         config.logger = logger;
         return config;

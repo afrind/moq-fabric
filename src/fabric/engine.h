@@ -121,7 +121,11 @@ namespace moq::fabric {
       private:
         void NewPeerConnection(const std::shared_ptr<QuicConnection>& connection);
         void PeerConnectionClosed(uint64_t session_id);
-        void CheckThread(int interval_ms);
+        std::chrono::milliseconds CheckInterval() const;
+        /// Expires and saves subscribe sequences, then reschedules itself.
+        void CheckSequences();
+        /// Redials disconnected peers and starts queued dials, then reschedules itself.
+        void CheckPeers();
         void LoadSubscribeSequences();
         void SaveSubscribeSequences();
         /// Drops subscribes for a source that left the node table and forwards the withdrawal.
@@ -224,13 +228,15 @@ namespace moq::fabric {
             std::optional<std::uint64_t> metric;
         };
 
-        /// Redials waiting for the check thread, so a close callback does not dial inline.
+        /// Redials waiting for CheckPeers, so a close callback does not dial inline.
         std::vector<PendingDial> pending_dials_;
         // Parentheses stop a Windows max macro from rewriting this call.
         PeerSessionId next_placeholder_{ (std::numeric_limits<PeerSessionId>::max)() };
 
         std::shared_ptr<QuicEndpoint> endpoint_;
-        std::thread check_thr_;
+        Executor* executor_{ nullptr };
+        Executor::TimerId sequence_timer_{};
+        Executor::TimerId peer_timer_{};
         /// What the sequence file holds.
         std::vector<SavedSubscribeSequence> saved_sequences_;
         /// Serializes sequence saves. Held across the file write, so it is not the forwarding lock.

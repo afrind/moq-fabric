@@ -1498,8 +1498,11 @@ namespace moq::fabric {
                                          config_.tls_key_filename,
                                          config_.listen_port,
                                          [this](const auto& connection) { NewPeerConnection(connection); });
-
-        check_thr_ = std::thread(&Engine::CheckThread, this, static_cast<int>(config_.check_interval_ms));
+        executor_ = &endpoint_->GetExecutor();
+        executor_->Post([this] {
+            sequence_timer_ = executor_->Schedule(CheckInterval() / 2, [this] { CheckSequences(); });
+            peer_timer_ = executor_->Schedule(CheckInterval(), [this] { CheckPeers(); });
+        });
 
         for (const auto& [host, port] : config_.peers) {
             CreatePeerSession(host, port);
@@ -1513,13 +1516,14 @@ namespace moq::fabric {
 
     Engine::~Engine()
     {
-        // Stop threads
         stop_ = true;
 
         SPDLOG_LOGGER_INFO(LOGGER, "Closing peer manager threads");
 
-        if (check_thr_.joinable())
-            check_thr_.join();
+        executor_->RunSync([this] {
+            executor_->Cancel(sequence_timer_);
+            executor_->Cancel(peer_timer_);
+        });
 
         // Callbacks keep a session alive and can run after the map releases it. Close every
         // connection and stop the packet loop while this engine is still intact for them.
@@ -1988,7 +1992,7 @@ namespace moq::fabric {
             return;
         }
 
-        // Callers run on application threads and the check thread.
+        // Callers run on application threads and the network thread.
         std::lock_guard lock(save_mutex_);
         try {
             auto rows = info_base_->SequencesFor(node_info_.id);
@@ -2046,82 +2050,75 @@ namespace moq::fabric {
         }
     }
 
-    void Engine::CheckThread(int interval_ms)
+    std::chrono::milliseconds Engine::CheckInterval() const
     {
-        SPDLOG_LOGGER_INFO(LOGGER, "Running peer manager outbound peer connection thread");
+        // Parentheses stop a Windows max macro from rewriting this call.
+        return std::chrono::milliseconds((std::max)(config_.check_interval_ms, std::uint64_t{ 2000 }));
+    }
 
-        if (interval_ms < 2000)
-            interval_ms = 2000;
+    void Engine::CheckSequences()
+    {
+        info_base_->ExpireSubscribeSequences(std::chrono::steady_clock::now());
+        SaveSubscribeSequences();
+        sequence_timer_ = executor_->Schedule(CheckInterval() / 2, [this] { CheckSequences(); });
+    }
 
-        auto start = std::chrono::system_clock::now();
-
-        while (not stop_) {
-            info_base_->ExpireSubscribeSequences(std::chrono::steady_clock::now());
-            SaveSubscribeSequences();
-
-            auto check = std::chrono::system_clock::now();
-
-            // Run check only after interval ms
-            if (std::chrono::duration_cast<std::chrono::milliseconds>(check - start).count() >= interval_ms) {
-                start = std::chrono::system_clock::now();
-
-                std::vector<std::shared_ptr<PeerSession>> reconnect;
-                {
-                    std::lock_guard lock(mutex_);
-                    for (const auto& [_, sess] : client_peer_sessions_) {
-                        if (sess && sess->Status() == PeerSession::StatusValue::kDisconnected) {
-                            reconnect.push_back(sess);
-                        }
-                    }
-                }
-
-                struct Rekey
-                {
-                    PeerSessionId old_id{ 0 };
-                    PeerSessionId new_id{ 0 };
-                    std::shared_ptr<PeerSession> session;
-                };
-                std::vector<Rekey> rekey;
-                for (const auto& sess : reconnect) {
-                    const auto old_id = sess->GetSessionId();
-                    // Reconnect replaces the endpoint, so the connection id changes.
-                    SPDLOG_LOGGER_INFO(LOGGER, "Peer session {} disconnected, reconnecting", old_id);
-                    sess->Connect();
-                    const auto new_id = sess->GetSessionId();
-                    if (new_id == 0) {
-                        continue;
-                    }
-                    if (new_id != old_id) {
-                        rekey.push_back(Rekey{ old_id, new_id, sess });
-                    }
-                    sess->Begin();
-                }
-
-                if (!rekey.empty()) {
-                    std::lock_guard lock(mutex_);
-                    for (const auto& item : rekey) {
-                        const auto it = client_peer_sessions_.find(item.old_id);
-                        if (it == client_peer_sessions_.end() || it->second != item.session) {
-                            continue;
-                        }
-                        client_peer_sessions_.erase(it);
-                        client_peer_sessions_.try_emplace(item.new_id, item.session);
-                    }
-                }
-
-                std::vector<PendingDial> pending;
-                {
-                    std::lock_guard lock(mutex_);
-                    pending.swap(pending_dials_);
-                }
-                for (const auto& dial : pending) {
-                    CreatePeerSession(dial.host, dial.port, dial.metric);
+    void Engine::CheckPeers()
+    {
+        std::vector<std::shared_ptr<PeerSession>> reconnect;
+        {
+            std::lock_guard lock(mutex_);
+            for (const auto& [_, sess] : client_peer_sessions_) {
+                if (sess && sess->Status() == PeerSession::StatusValue::kDisconnected) {
+                    reconnect.push_back(sess);
                 }
             }
-
-            // Sleep shorter so that the loop can be stopped within this time instead of a larger interval
-            std::this_thread::sleep_for(std::chrono::milliseconds(interval_ms / 2));
         }
+
+        struct Rekey
+        {
+            PeerSessionId old_id{ 0 };
+            PeerSessionId new_id{ 0 };
+            std::shared_ptr<PeerSession> session;
+        };
+        std::vector<Rekey> rekey;
+        for (const auto& sess : reconnect) {
+            const auto old_id = sess->GetSessionId();
+            // Reconnect opens a new connection, so the connection id changes.
+            SPDLOG_LOGGER_INFO(LOGGER, "Peer session {} disconnected, reconnecting", old_id);
+            sess->Connect();
+            const auto new_id = sess->GetSessionId();
+            if (new_id == 0) {
+                continue;
+            }
+            if (new_id != old_id) {
+                rekey.push_back(Rekey{ old_id, new_id, sess });
+            }
+            sess->Begin();
+        }
+
+        if (!rekey.empty()) {
+            std::lock_guard lock(mutex_);
+            for (const auto& item : rekey) {
+                const auto it = client_peer_sessions_.find(item.old_id);
+                if (it == client_peer_sessions_.end() || it->second != item.session) {
+                    continue;
+                }
+                client_peer_sessions_.erase(it);
+                client_peer_sessions_.try_emplace(item.new_id, item.session);
+            }
+        }
+
+        std::vector<PendingDial> pending;
+        {
+            std::lock_guard lock(mutex_);
+            pending.swap(pending_dials_);
+        }
+        for (const auto& dial : pending) {
+            CreatePeerSession(dial.host, dial.port, dial.metric);
+        }
+
+        peer_timer_ = executor_->Schedule(CheckInterval(), [this] { CheckPeers(); });
     }
 
     /*

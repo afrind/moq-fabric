@@ -23,6 +23,8 @@
 #include <picoquic.h>
 #include <picoquic_packet_loop.h>
 
+#include "executor.h"
+
 namespace moq::fabric {
 
     enum class StreamClose : uint8_t
@@ -135,7 +137,8 @@ namespace moq::fabric {
         void Shutdown();
         ~QuicEndpoint();
 
-        bool OnNetworkThread() const { return std::this_thread::get_id() == network_thread_id_; }
+        bool OnNetworkThread() const { return executor_.InLoopThread(); }
+        Executor& GetExecutor() { return executor_; }
 
       private:
         friend class QuicConnection;
@@ -143,8 +146,6 @@ namespace moq::fabric {
         QuicEndpoint(std::string cert_file, std::string key_file, uint16_t port, AcceptFn on_accept);
 
         void StartThread();
-        void Drain();
-        bool Posted();
         void Post(std::function<void()> fn);
         void Run(std::function<void()> fn);
         std::shared_ptr<QuicConnection> Adopt(picoquic_cnx_t* cnx);
@@ -170,11 +171,9 @@ namespace moq::fabric {
         picoquic_quic_t* quic_{ nullptr };
         picoquic_network_thread_ctx_t* thread_{ nullptr };
         picoquic_packet_loop_param_t loop_params_{};
-        std::thread::id network_thread_id_{};
         bool active_{ false };
+        Executor executor_;
 
-        std::mutex queue_mutex_;
-        std::vector<std::function<void()>> queue_;
         std::mutex connections_mutex_;
         std::vector<std::pair<uint64_t, std::shared_ptr<QuicConnection>>> connections_;
     };
