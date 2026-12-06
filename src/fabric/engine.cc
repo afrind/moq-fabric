@@ -192,7 +192,6 @@ namespace moq::fabric {
 
     bool Engine::HasSubscribers(uint64_t track_fullname_hash) const
     {
-        std::lock_guard lock(info_base_->mutex_);
         for (auto it = info_base_->client_fib_.lower_bound({ track_fullname_hash, 0 });
              it != info_base_->client_fib_.end();
              ++it) {
@@ -221,7 +220,6 @@ namespace moq::fabric {
           NodeId().Value(subscribe_info.track.source_node_id),
           withdraw);
 
-        std::lock_guard ib_lock(info_base_->mutex_);
 
         std::shared_ptr<PeerSession> peer_session;
         if (auto server_it = server_peer_sessions_.find(peer_session_id); server_it != server_peer_sessions_.end()) {
@@ -326,7 +324,7 @@ namespace moq::fabric {
             // A restored session sends the same subscribe again. The record is not new, but the
             // forwarding path is, and the publisher has to start sending onto it.
             if (is_updated || path_ready || live_replay) {
-                if (auto* delegate = LoadDelegate()) {
+                if (auto* delegate = delegate_) {
                     SPDLOG_LOGGER_DEBUG(LOGGER,
                                         "Notifying delegate of subscribe fullname: {} new_group_request: {}",
                                         subscribe_info.details.track_hash.track_fullname_hash,
@@ -413,7 +411,7 @@ namespace moq::fabric {
                 SPDLOG_LOGGER_INFO(LOGGER, "No peers left for subscribe fullname: {}", track_hash);
             }
 
-            if (auto* delegate = LoadDelegate()) {
+            if (auto* delegate = delegate_) {
                 // A leftover fib is not a subscriber. The publisher stops when no remote node
                 // still wants the track.
                 delegate->OnPeerUnsubscribe(track_hash, remote_subscribers);
@@ -461,7 +459,6 @@ namespace moq::fabric {
         if (!updated && !withdraw) {
             // A publisher has one encoding. The first announce keeps it. The session is
             // recorded either way, so a later withdraw from this path is not the last copy.
-            std::lock_guard lock(info_base_->mutex_);
             const auto stored = info_base_->announces_.find(announce_info.track.fullname_hash);
             if (stored != info_base_->announces_.end()) {
                 const auto source = stored->second.find(announce_info.track.source_node_id);
@@ -499,7 +496,6 @@ namespace moq::fabric {
         // One path losing the origin must not unpublish a track another session still advertises.
         bool source_reachable = announce_info.track.source_node_id == node_info_.id;
         if (!source_reachable) {
-            std::lock_guard lock(info_base_->mutex_);
             source_reachable = info_base_->nodes_best_.contains(announce_info.track.source_node_id);
         }
 
@@ -507,7 +503,7 @@ namespace moq::fabric {
             return;
         }
 
-        if (auto* delegate = LoadDelegate()) {
+        if (auto* delegate = delegate_) {
             const auto name = ToTrackName(announce_info.track.name_space, announce_info.track.name);
             if (announce_info.details.flags & 1) {
                 delegate->OnPeerNamespace(name.name_space, announce_info.details.encoding, withdraw);
@@ -527,7 +523,7 @@ namespace moq::fabric {
         switch (status) {
             case PeerSession::StatusValue::kConnected: {
                 SPDLOG_LOGGER_INFO(LOGGER, "Peer session connected peer_session_id: {}", peer_session_id);
-                if (auto* delegate = LoadDelegate()) {
+                if (auto* delegate = delegate_) {
                     delegate->OnPeerUp(peer_session_id);
                 }
                 break;
@@ -537,7 +533,7 @@ namespace moq::fabric {
 
             default: {
                 SPDLOG_LOGGER_INFO(LOGGER, "Peer session not connected peer_session_id: {}", peer_session_id);
-                if (auto* delegate = LoadDelegate()) {
+                if (auto* delegate = delegate_) {
                     delegate->OnPeerDown(peer_session_id);
                 }
 
@@ -545,7 +541,6 @@ namespace moq::fabric {
                 // runs, so GetSessionId() is already 0 and cannot be matched against the tables.
                 std::shared_ptr<PeerSession> dying;
                 {
-                    std::lock_guard lock(mutex_);
                     if (const auto it = server_peer_sessions_.find(peer_session_id);
                         it != server_peer_sessions_.end()) {
                         dying = it->second;
@@ -560,7 +555,6 @@ namespace moq::fabric {
                 // subscribe; the next subgroup uses that session.
                 std::set<NodeIdValueType> was_best;
                 if (dying) {
-                    std::lock_guard lock(info_base_->mutex_);
                     for (const auto& [node_id, weak] : info_base_->nodes_best_) {
                         if (const auto session = weak.lock(); session && session == dying) {
                             was_best.insert(node_id);
@@ -576,7 +570,6 @@ namespace moq::fabric {
 
                 std::vector<SubscribeInfo> remove_sub;
                 {
-                    std::lock_guard lock(info_base_->mutex_);
                     for (const auto& [_, by_source] : info_base_->subscribes_) {
                         for (const auto& [source_id, si] : by_source) {
                             if (std::find(gone.begin(), gone.end(), source_id) != gone.end()) {
@@ -600,7 +593,6 @@ namespace moq::fabric {
                 if (!gone.empty()) {
                     std::vector<AnnounceInfo> drop_announces;
                     {
-                        std::lock_guard lock(info_base_->mutex_);
                         for (const auto& [_, by_source] : info_base_->announces_) {
                             for (const auto& [source_id, info] : by_source) {
                                 if (std::find(gone.begin(), gone.end(), source_id) != gone.end()) {
@@ -696,7 +688,6 @@ namespace moq::fabric {
         bool stash = false;
 
         {
-            std::lock_guard lock(info_base_->mutex_);
             auto it = info_base_->peer_fib_.find({ peer_session_id, data_header.sns_id });
             if (it == info_base_->peer_fib_.end()) {
                 stash = true;
@@ -767,8 +758,7 @@ namespace moq::fabric {
                                 continue;
                             }
                             step.open_stream = true;
-                            // Record the open before releasing the lock. CloseStream can run before
-                            // the connection thread inserts the stream.
+                            // Record the open now. CloseStream can run before the stream is inserted.
                             entry.ArmOpen(step.key);
                         } else {
                             step.stream = sid_it->second;
@@ -798,7 +788,7 @@ namespace moq::fabric {
 
         for (auto& step : steps) {
             if (step.to_delegate) {
-                if (auto* delegate = LoadDelegate()) {
+                if (auto* delegate = delegate_) {
                     if (eflags.reliable) {
                         delegate->OnPeerData(
                           peer_session_id, step.track_hash, is_new_stream, stream_id, step.client_data);
@@ -833,7 +823,6 @@ namespace moq::fabric {
                     auto opened = step.session->CreateStream(data_header.priority);
                     std::shared_ptr<QuicStream> discard;
                     {
-                        std::lock_guard lock(info_base_->mutex_);
                         const auto fib = info_base_->peer_fib_.find({ peer_session_id, data_header.sns_id });
                         const bool created = opened != nullptr;
                         if (fib == info_base_->peer_fib_.end() || !created) {
@@ -925,7 +914,6 @@ namespace moq::fabric {
 
     void Engine::EndSubgroup(std::uint64_t track_full_name_hash, uint64_t group_id, uint64_t subgroup_id, bool reset)
     {
-        std::lock_guard lock(info_base_->mutex_);
         const auto key = SubgroupStreamKey(group_id, subgroup_id);
         std::vector<std::pair<std::uint64_t, PeerSessionId>> finished_drains;
 
@@ -995,7 +983,6 @@ namespace moq::fabric {
         SendFlags eflags;
 
         {
-            std::lock_guard lock(info_base_->mutex_);
 
             DataHeader data_header;
             data_header.type = type;
@@ -1073,8 +1060,7 @@ namespace moq::fabric {
                             continue;
                         }
                         out.open_stream = true;
-                        // Record the open before releasing the lock. EndSubgroup can run before
-                        // the connection thread inserts the stream.
+                        // Record the open now. EndSubgroup can run before the stream is inserted.
                         fib_entry.ArmOpen(out.key);
                     } else {
                         out.stream = stream_it->second;
@@ -1116,7 +1102,6 @@ namespace moq::fabric {
                       auto opened = out.session->CreateStream(priority);
                       std::shared_ptr<QuicStream> discard;
                       {
-                          std::lock_guard lock(info_base_->mutex_);
                           const auto fib = info_base_->client_fib_.find({ track_full_name_hash, out.session_id });
                           const bool created = opened != nullptr;
                           if (fib == info_base_->client_fib_.end() || !created) {
@@ -1177,7 +1162,6 @@ namespace moq::fabric {
                                            next);
                               });
                           } else {
-                              std::lock_guard lock(info_base_->mutex_);
                               HoldPublish(track_full_name_hash,
                                           HeldPublish{ priority, ttl, type, group_id, subgroup_id, data });
                           }
@@ -1315,7 +1299,6 @@ namespace moq::fabric {
 
     void Engine::Announce(const TrackName& track_name, Announcement kind, Encoding encoding, bool withdraw)
     {
-        std::lock_guard lock(info_base_->mutex_);
         const auto track_full_name = ToFullName(track_name);
         const bool publish_namespace = kind == Announcement::kNamespace;
         AnnounceInfo ai;
@@ -1449,7 +1432,7 @@ namespace moq::fabric {
             }
 
             for (const auto& sub_info : to_notify) {
-                if (auto* delegate = LoadDelegate()) {
+                if (auto* delegate = delegate_) {
                     SPDLOG_LOGGER_INFO(LOGGER,
                                        "Notifying delegate of subscribe fullname: {}",
                                        sub_info.details.track_hash.track_fullname_hash);
@@ -1503,7 +1486,7 @@ namespace moq::fabric {
 
     void Engine::SetDelegate(Delegate* delegate)
     {
-        delegate_.store(delegate, std::memory_order_release);
+        delegate_ = delegate;
     }
 
     Engine::~Engine()
@@ -1547,8 +1530,6 @@ namespace moq::fabric {
     {
         uint64_t update_ref = rand();
 
-        std::unique_lock engine_lock(mutex_);
-        std::unique_lock ib_lock(info_base_->mutex_);
 
         if (withdraw) {
             auto it = info_base_->peer_fib_.find({ peer_session.GetSessionId(), sns.id });
@@ -1706,8 +1687,6 @@ namespace moq::fabric {
 
         // A datagram can pass the control stream. Replay anything that arrived before this SNS.
         auto pending = peer_session.TakePending(sns.id);
-        ib_lock.unlock();
-        engine_lock.unlock();
 
         for (auto& item : pending) {
             ForwardPeerData(peer_session.GetSessionId(),
@@ -1722,7 +1701,6 @@ namespace moq::fabric {
 
     void Engine::ForwardingBaseSyncPeer(PeerSession& peer_session)
     {
-        std::lock_guard _(mutex_);
 
         SendKnownNodes(peer_session);
 
@@ -1750,7 +1728,6 @@ namespace moq::fabric {
 
     void Engine::PropagateNodeInfo(PeerSessionId peer_session_id, const NodeInfo& node_info, bool withdraw)
     {
-        std::lock_guard _(mutex_);
 
         auto send_one = [&](const std::shared_ptr<PeerSession>& peer_session) {
             if (peer_session->remote_node_info_.id == node_info.id) {
@@ -1791,7 +1768,6 @@ namespace moq::fabric {
             return false;
         };
 
-        std::lock_guard _(mutex_);
 
         // Advertise node info to peer
         for (auto& [_, peer_session] : client_peer_sessions_) {
@@ -1875,7 +1851,6 @@ namespace moq::fabric {
     {
         std::vector<NodeIdValueType> changed;
         {
-            std::lock_guard lock(info_base_->mutex_);
             std::vector<NodeIdValueType> ids;
             NodeIdValueType previous{ 0 };
             bool any{ false };
@@ -1920,7 +1895,6 @@ namespace moq::fabric {
                            session->GetSessionId(),
                            before);
         session->SendNodeInfo(session->LocalNodeAdvertisement());
-        std::lock_guard lock(mutex_);
         SendKnownNodes(*session);
     }
 
@@ -1935,7 +1909,6 @@ namespace moq::fabric {
 
         bool duplicate{ false };
         {
-            std::lock_guard lock(mutex_);
             for (const auto& [_, session] : client_peer_sessions_) {
                 if (session && session->peer_host_ == host && session->peer_port_ == port) {
                     duplicate = true;
@@ -1982,7 +1955,6 @@ namespace moq::fabric {
             return;
         }
 
-        std::lock_guard lock(save_mutex_);
         try {
             auto rows = info_base_->SequencesFor(node_info_.id);
             if (rows == saved_sequences_) {
@@ -2026,7 +1998,6 @@ namespace moq::fabric {
     {
         std::vector<SubscribeInfo> withdrawn;
         {
-            std::lock_guard lock(info_base_->mutex_);
             for (const auto& [_, by_source] : info_base_->subscribes_) {
                 if (const auto it = by_source.find(source); it != by_source.end()) {
                     withdrawn.push_back(it->second);
@@ -2056,7 +2027,6 @@ namespace moq::fabric {
     {
         std::vector<std::shared_ptr<PeerSession>> reconnect;
         {
-            std::lock_guard lock(mutex_);
             for (const auto& [_, sess] : client_peer_sessions_) {
                 if (sess && sess->Status() == PeerSession::StatusValue::kDisconnected) {
                     reconnect.push_back(sess);
@@ -2087,7 +2057,6 @@ namespace moq::fabric {
         }
 
         if (!rekey.empty()) {
-            std::lock_guard lock(mutex_);
             for (const auto& item : rekey) {
                 const auto it = client_peer_sessions_.find(item.old_id);
                 if (it == client_peer_sessions_.end() || it->second != item.session) {
@@ -2100,7 +2069,6 @@ namespace moq::fabric {
 
         std::vector<PendingDial> pending;
         {
-            std::lock_guard lock(mutex_);
             pending.swap(pending_dials_);
         }
         for (const auto& dial : pending) {
@@ -2120,7 +2088,6 @@ namespace moq::fabric {
         std::shared_ptr<PeerSession> peer_sess;
 
         {
-            std::lock_guard _(mutex_);
 
             if (server_peer_sessions_.contains(conn_id)) {
                 return;
@@ -2143,7 +2110,6 @@ namespace moq::fabric {
     {
         std::vector<std::shared_ptr<PeerSession>> sessions;
         {
-            std::lock_guard lock(mutex_);
             sessions.reserve(server_peer_sessions_.size() + client_peer_sessions_.size());
             for (const auto& [_, session] : server_peer_sessions_) {
                 if (session) {
@@ -2178,7 +2144,6 @@ namespace moq::fabric {
         std::shared_ptr<PeerSession> peer_sess;
 
         {
-            std::lock_guard _(mutex_);
 
             auto peer_it = server_peer_sessions_.find(session_id);
             if (peer_it == server_peer_sessions_.end()) {
@@ -2216,7 +2181,6 @@ namespace moq::fabric {
     {
         std::vector<std::pair<std::uint64_t, HeldPublish>> batch;
         {
-            std::lock_guard lock(info_base_->mutex_);
             for (const auto track : tracks) {
                 auto it = held_publish_.find(track);
                 if (it == held_publish_.end()) {
@@ -2250,7 +2214,6 @@ namespace moq::fabric {
         };
         std::vector<IngressReplay> replays;
         {
-            std::lock_guard lock(info_base_->mutex_);
             const auto best_weak = info_base_->GetBestPeerSession(node_id);
             const auto best = best_weak.lock();
             if (!best) {
@@ -2578,7 +2541,7 @@ namespace moq::fabric {
         if (purged.streams.empty()) {
             return;
         }
-        auto* delegate = LoadDelegate();
+        auto* delegate = delegate_;
         if (delegate == nullptr) {
             return;
         }
@@ -2595,10 +2558,6 @@ namespace moq::fabric {
                              uint64_t track_fullname_hash,
                              StreamClose flag)
     {
-        // Engine mutex first, then the forwarding tables. SnsReceived uses that same order.
-        std::unique_lock engine_lock(mutex_);
-        std::unique_lock ib_lock(info_base_->mutex_);
-
         // A purge of this session must not close the stream again after this callback.
         info_base_->ForgetLocalStream(peer_session_id, stream_id);
 
@@ -2633,10 +2592,8 @@ namespace moq::fabric {
             ReleaseDrainedPeerEgress(peer_session_id, sns, egress_id);
         }
 
-        // After the table walk and the locks, so a callback into the peer manager is safe.
-        ib_lock.unlock();
-        engine_lock.unlock();
-        if (auto* delegate = LoadDelegate(); delegate != nullptr && notify_delegate) {
+        // After the table walk, so a callback into the peer manager cannot change the table under it.
+        if (auto* delegate = delegate_; delegate != nullptr && notify_delegate) {
             delegate->OnPeerStreamClosed(peer_session_id, track_fullname_hash, stream_id, flag == StreamClose::kReset);
         }
     }
@@ -2720,7 +2677,6 @@ namespace moq::fabric {
 
         std::vector<Candidate> candidates;
         {
-            std::lock_guard lock(mutex_);
             candidates.reserve(server_peer_sessions_.size() + client_peer_sessions_.size());
             for (const auto& [key, session] : server_peer_sessions_) {
                 if (session) {
@@ -2778,7 +2734,6 @@ namespace moq::fabric {
             // Purge the real id here, then point the remaining nodes at the path that is left.
             std::set<NodeIdValueType> was_best;
             {
-                std::lock_guard lock(info_base_->mutex_);
                 for (const auto& [node_id, weak] : info_base_->nodes_best_) {
                     if (const auto best = weak.lock(); best && best == session) {
                         was_best.insert(node_id);
@@ -2805,7 +2760,6 @@ namespace moq::fabric {
         session->ClearLocalState();
 
         {
-            std::lock_guard lock(mutex_);
             for (const auto& [_, other] : client_peer_sessions_) {
                 if (other && other != session) {
                     other->ForgetIngress(map_key);
@@ -2834,7 +2788,6 @@ namespace moq::fabric {
         auto new_id = session->GetSessionId();
 
         {
-            std::lock_guard lock(mutex_);
             const auto it = client_peer_sessions_.find(map_key);
             if (it != client_peer_sessions_.end() && it->second == session) {
                 client_peer_sessions_.erase(it);
@@ -2853,7 +2806,6 @@ namespace moq::fabric {
         std::vector<std::pair<std::pair<std::string, std::uint16_t>, std::optional<std::uint64_t>>> redial;
         std::vector<std::pair<std::string, std::uint16_t>> dialed;
         {
-            std::lock_guard lock(mutex_);
             redial.reserve(inbound_redial_.size());
             for (const auto& entry : inbound_redial_) {
                 redial.push_back(entry);
@@ -2886,7 +2838,6 @@ namespace moq::fabric {
         }
 
         if (!drop.empty()) {
-            std::lock_guard lock(mutex_);
             for (const auto& item : drop) {
                 inbound_redial_.erase(item);
             }
@@ -2896,7 +2847,6 @@ namespace moq::fabric {
             return;
         }
 
-        std::lock_guard lock(mutex_);
         for (const auto& item : dial) {
             SPDLOG_LOGGER_INFO(
               LOGGER, "Dialing peer {} after the inbound session closed", PeerAddressText(item.host, item.port));
@@ -2908,7 +2858,6 @@ namespace moq::fabric {
     {
         std::vector<std::pair<std::string, std::uint16_t>> redial;
         {
-            std::lock_guard lock(mutex_);
             redial.reserve(inbound_redial_.size());
             for (const auto& [endpoint, _] : inbound_redial_) {
                 redial.push_back(endpoint);
@@ -2925,7 +2874,6 @@ namespace moq::fabric {
             return;
         }
 
-        std::lock_guard lock(mutex_);
         for (const auto& item : drop) {
             inbound_redial_.erase(item);
         }
@@ -2967,7 +2915,6 @@ namespace moq::fabric {
                 }
             }
             {
-                std::lock_guard lock(mutex_);
                 const auto [it, inserted] = inbound_redial_.try_emplace({ address, port }, std::nullopt);
                 (void)inserted;
                 if (metric.has_value()) {
@@ -3012,7 +2959,6 @@ namespace moq::fabric {
 
         bool remembered{ false };
         {
-            std::lock_guard lock(mutex_);
             const auto it = inbound_redial_.find({ address, port });
             if (it != inbound_redial_.end()) {
                 it->second = metric;

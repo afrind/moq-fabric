@@ -59,7 +59,6 @@ namespace moq::fabric {
     ForwardingBase::NodeAddResult ForwardingBase::AddNode(std::shared_ptr<PeerSession> peer_session,
                                                           const NodeInfo& node_info)
     {
-        std::lock_guard _(mutex_);
 
         NodeInfo previous;
         bool had_previous{ false };
@@ -84,13 +83,12 @@ namespace moq::fabric {
                 result.best_info_changed = !had_previous || !SameAdvertisement(previous, node_info);
             }
         }
-        NoteSourceReachableUnlocked(node_info.id);
+        NoteSourceReachable(node_info.id);
         return result;
     }
 
     bool ForwardingBase::RemoveNode(PeerSessionId peer_session_id, NodeIdValueType node_id)
     {
-        std::lock_guard _(mutex_);
 
         auto ids_it = nodes_by_peer_session_.find(peer_session_id);
         if (ids_it != nodes_by_peer_session_.end()) {
@@ -116,7 +114,7 @@ namespace moq::fabric {
             }
         }
         if (!still_reachable) {
-            NoteSourceUnreachableUnlocked(node_id, std::chrono::steady_clock::now());
+            NoteSourceUnreachable(node_id, std::chrono::steady_clock::now());
         }
         return still_reachable;
     }
@@ -124,7 +122,6 @@ namespace moq::fabric {
     ForwardingBase::SessionPurge ForwardingBase::PurgePeerSessionInfo(PeerSessionId peer_session_id)
     {
         SessionPurge result;
-        std::lock_guard _(mutex_);
 
         auto ids_it = nodes_by_peer_session_.find(peer_session_id);
         if (ids_it != nodes_by_peer_session_.end()) {
@@ -154,7 +151,7 @@ namespace moq::fabric {
                     if (have_info) {
                         result.nodes.push_back(std::move(withdrawn));
                     }
-                    NoteSourceUnreachableUnlocked(node_id, std::chrono::steady_clock::now());
+                    NoteSourceUnreachable(node_id, std::chrono::steady_clock::now());
                 }
             }
 
@@ -204,7 +201,6 @@ namespace moq::fabric {
 
     bool ForwardingBase::NoteLocalStream(PeerSessionId session_id, std::uint64_t stream_id, std::uint64_t track_hash)
     {
-        std::lock_guard _(mutex_);
 
         // Purged sessions have no ingress entries. Recording the stream now would keep it past the
         // only chance to tell the subscriber, so the caller closes it immediately.
@@ -225,7 +221,6 @@ namespace moq::fabric {
 
     void ForwardingBase::ForgetLocalStream(PeerSessionId session_id, std::uint64_t stream_id)
     {
-        std::lock_guard _(mutex_);
         auto streams = local_streams_.find(session_id);
         if (streams == local_streams_.end()) {
             return;
@@ -252,8 +247,7 @@ namespace moq::fabric {
 
     bool ForwardingBase::AddSubscribe(const SubscribeInfo& subscribe_info)
     {
-        std::lock_guard _(mutex_);
-        ExpireSubscribeSequencesUnlocked(std::chrono::steady_clock::now());
+        ExpireSubscribeSequences(std::chrono::steady_clock::now());
 
         const auto hash = subscribe_info.track.fullname_hash;
         const auto source = subscribe_info.track.source_node_id;
@@ -299,7 +293,6 @@ namespace moq::fabric {
 
     bool ForwardingBase::IsLiveSubscribe(const SubscribeInfo& subscribe_info) const
     {
-        std::lock_guard _(mutex_);
 
         const auto hash = subscribe_info.track.fullname_hash;
         const auto source = subscribe_info.track.source_node_id;
@@ -318,7 +311,6 @@ namespace moq::fabric {
 
     bool ForwardingBase::RemoveSubscribe(const SubscribeInfo& subscribe_info, bool force)
     {
-        std::lock_guard _(mutex_);
 
         const auto hash = subscribe_info.track.fullname_hash;
         const auto source = subscribe_info.track.source_node_id;
@@ -368,33 +360,13 @@ namespace moq::fabric {
 
     void ForwardingBase::SetLocalNode(NodeIdValueType node_id)
     {
-        std::lock_guard _(mutex_);
         local_node_id_ = node_id;
-    }
-
-    void ForwardingBase::NoteSourceUnreachable(NodeIdValueType source, std::chrono::steady_clock::time_point now)
-    {
-        std::lock_guard _(mutex_);
-        NoteSourceUnreachableUnlocked(source, now);
-    }
-
-    void ForwardingBase::NoteSourceReachable(NodeIdValueType source)
-    {
-        std::lock_guard _(mutex_);
-        NoteSourceReachableUnlocked(source);
-    }
-
-    void ForwardingBase::ExpireSubscribeSequences(std::chrono::steady_clock::time_point now)
-    {
-        std::lock_guard _(mutex_);
-        ExpireSubscribeSequencesUnlocked(now);
     }
 
     std::optional<std::uint16_t> ForwardingBase::StoredSequence(std::uint64_t track_fullname_hash,
                                                                NodeIdValueType source)
     {
-        std::lock_guard _(mutex_);
-        ExpireSubscribeSequencesUnlocked(std::chrono::steady_clock::now());
+        ExpireSubscribeSequences(std::chrono::steady_clock::now());
         const auto mark = subscribe_seq_.find({ track_fullname_hash, source });
         if (mark == subscribe_seq_.end()) {
             return std::nullopt;
@@ -404,8 +376,7 @@ namespace moq::fabric {
 
     std::optional<std::uint16_t> ForwardingBase::StoredEpoch(std::uint64_t track_fullname_hash, NodeIdValueType source)
     {
-        std::lock_guard _(mutex_);
-        ExpireSubscribeSequencesUnlocked(std::chrono::steady_clock::now());
+        ExpireSubscribeSequences(std::chrono::steady_clock::now());
 
         const auto mark = subscribe_seq_.find({ track_fullname_hash, source });
         if (mark == subscribe_seq_.end()) {
@@ -419,7 +390,6 @@ namespace moq::fabric {
                                       std::uint16_t seq,
                                       std::uint16_t epoch)
     {
-        std::lock_guard _(mutex_);
         auto& record = subscribe_seq_[{ track_fullname_hash, source }];
         record.epoch = epoch;
         record.seq = seq;
@@ -429,8 +399,7 @@ namespace moq::fabric {
 
     std::vector<SavedSubscribeSequence> ForwardingBase::SequencesFor(NodeIdValueType source)
     {
-        std::lock_guard _(mutex_);
-        ExpireSubscribeSequencesUnlocked(std::chrono::steady_clock::now());
+        ExpireSubscribeSequences(std::chrono::steady_clock::now());
 
         std::vector<SavedSubscribeSequence> rows;
         for (const auto& [key, record] : subscribe_seq_) {
@@ -441,7 +410,7 @@ namespace moq::fabric {
         return rows;
     }
 
-    void ForwardingBase::NoteSourceUnreachableUnlocked(NodeIdValueType source,
+    void ForwardingBase::NoteSourceUnreachable(NodeIdValueType source,
                                                        std::chrono::steady_clock::time_point now)
     {
         if (local_node_id_ != 0 && source == local_node_id_) {
@@ -478,14 +447,14 @@ namespace moq::fabric {
         }
     }
 
-    void ForwardingBase::NoteSourceReachableUnlocked(NodeIdValueType /*source*/)
+    void ForwardingBase::NoteSourceReachable(NodeIdValueType /*source*/)
     {
         // A node advertisement means the source is reachable again. The retention interval
         // still ends 30 seconds after this receiver removed the source. Only a greater
         // subscribe sequence in the same epoch cancels it. A different epoch does not.
     }
 
-    void ForwardingBase::ExpireSubscribeSequencesUnlocked(std::chrono::steady_clock::time_point now)
+    void ForwardingBase::ExpireSubscribeSequences(std::chrono::steady_clock::time_point now)
     {
         for (auto it = subscribe_seq_.begin(); it != subscribe_seq_.end();) {
             if (!it->second.discard_at || now < *it->second.discard_at) {
@@ -508,7 +477,6 @@ namespace moq::fabric {
 
     std::optional<SubscribeInfo> ForwardingBase::GetSubscribe(uint64_t track_fullname_hash, NodeIdValueType src_node_id)
     {
-        std::lock_guard _(mutex_);
 
         auto it = subscribes_[track_fullname_hash].find(src_node_id);
         if (it != subscribes_[track_fullname_hash].end()) {
@@ -580,7 +548,6 @@ namespace moq::fabric {
 
     bool ForwardingBase::StoreAnnounce(const AnnounceInfo& announce_info, std::optional<PeerSessionId> session_id)
     {
-        std::lock_guard _(mutex_);
 
         // Bit 0 of flags is the namespace. An empty track name has the same hash as that namespace.
         const uint8_t kind = AnnounceKind(announce_info);
@@ -644,7 +611,6 @@ namespace moq::fabric {
 
     bool ForwardingBase::ClearAnnounce(const AnnounceInfo& announce_info, std::optional<PeerSessionId> session_id)
     {
-        std::lock_guard _(mutex_);
 
         const uint8_t kind = AnnounceKind(announce_info);
         const auto hash = announce_info.track.fullname_hash;
@@ -736,7 +702,6 @@ namespace moq::fabric {
             return;
         }
 
-        std::lock_guard _(mutex_);
         for (auto& [_, by_source] : announce_carriers_) {
             for (auto& [_, box] : by_source) {
                 auto session = box.sessions.find(session_id);
@@ -758,7 +723,6 @@ namespace moq::fabric {
 
     void ForwardingBase::DropLearnedAnnounces(NodeIdValueType self)
     {
-        std::lock_guard _(mutex_);
         for (auto it = announces_.begin(); it != announces_.end();) {
             auto& by_source = it->second;
             for (auto source = by_source.begin(); source != by_source.end();) {
@@ -790,7 +754,6 @@ namespace moq::fabric {
                                                              bool exact)
     {
         std::set<NodeIdValueType> announces_ids;
-        std::lock_guard _(mutex_);
 
         // Attempt to get a full match on namespace and/or namespace + name
         const auto th = TrackHash(name_space, name);
@@ -824,7 +787,6 @@ namespace moq::fabric {
 
     std::weak_ptr<PeerSession> ForwardingBase::GetBestPeerSession(NodeIdValueType node_id)
     {
-        std::lock_guard _(mutex_);
 
         auto it = nodes_best_.find(node_id);
         if (it != nodes_best_.end()) {
@@ -937,7 +899,6 @@ namespace moq::fabric {
 
     std::map<PeerSessionId, ForwardingBase::SessionForwardingCounts> ForwardingBase::ForwardingCountsBySession() const
     {
-        std::lock_guard _(mutex_);
 
         std::map<PeerSessionId, SessionForwardingCounts> counts;
 

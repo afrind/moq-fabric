@@ -6,7 +6,6 @@
 #include <picoquic_bbr.h>
 #include <picosocks.h>
 
-#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cstdint>
@@ -30,14 +29,6 @@ namespace moq::fabric {
         bool IsBidirectional(uint64_t stream_id)
         {
             return (stream_id & PICOQUIC_STREAM_ID_UNIDIR) == 0;
-        }
-
-        // One counter for every endpoint. A relay that dials and accepts otherwise numbers both
-        // connections from 1, and the engine treats that number as the session id.
-        std::uint64_t NextConnectionId()
-        {
-            static std::atomic<std::uint64_t> next{ 1 };
-            return next.fetch_add(1, std::memory_order_relaxed);
         }
 
         void ApplyTransportParameters(picoquic_quic_t* quic)
@@ -80,7 +71,6 @@ namespace moq::fabric {
 
     void QuicConnection::SetHandlers(Handlers handlers)
     {
-        std::lock_guard lock(handler_mutex_);
         handlers_ = std::move(handlers);
     }
 
@@ -198,11 +188,8 @@ namespace moq::fabric {
 
     int QuicConnection::OnEvent(uint64_t stream_id, uint8_t* bytes, size_t length, picoquic_call_back_event_t event)
     {
-        Handlers handlers;
-        {
-            std::lock_guard lock(handler_mutex_);
-            handlers = handlers_;
-        }
+        // A copy, because a handler can call SetHandlers() and replace the one that is running.
+        const Handlers handlers = handlers_;
 
         switch (event) {
             case picoquic_callback_ready:
@@ -362,7 +349,6 @@ namespace moq::fabric {
             picoquic_free(quic_);
             quic_ = nullptr;
         }
-        std::lock_guard lock(connections_mutex_);
         for (auto& [id, connection] : connections_) {
             (void)id;
             if (connection) {
@@ -405,7 +391,6 @@ namespace moq::fabric {
 
     void QuicEndpoint::Release(uint64_t id)
     {
-        std::lock_guard lock(connections_mutex_);
         std::erase_if(connections_, [&](const auto& item) { return item.first == id; });
     }
 
@@ -413,14 +398,13 @@ namespace moq::fabric {
     {
         std::shared_ptr<QuicConnection> connection;
         {
-            std::lock_guard lock(connections_mutex_);
             for (const auto& [id, existing] : connections_) {
                 (void)id;
                 if (existing && existing->cnx_ == cnx) {
                     return nullptr;
                 }
             }
-            connection = std::shared_ptr<QuicConnection>(new QuicConnection(shared_from_this(), cnx, NextConnectionId()));
+            connection = std::shared_ptr<QuicConnection>(new QuicConnection(shared_from_this(), cnx, next_connection_id_++));
             connections_.emplace_back(connection->Id(), connection);
         }
 
@@ -514,9 +498,8 @@ namespace moq::fabric {
             return nullptr;
         }
 
-        auto connection = std::shared_ptr<QuicConnection>(new QuicConnection(shared_from_this(), cnx, NextConnectionId()));
+        auto connection = std::shared_ptr<QuicConnection>(new QuicConnection(shared_from_this(), cnx, next_connection_id_++));
         {
-            std::lock_guard lock(connections_mutex_);
             connections_.emplace_back(connection->Id(), connection);
         }
 

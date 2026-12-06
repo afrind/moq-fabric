@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: BSD-2-Clause
 #pragma once
 
-#include <atomic>
 #include <map>
 #include <optional>
 #include <set>
@@ -77,7 +76,7 @@ namespace moq::fabric {
         std::uint64_t OpenLocalStreams() const;
 
         /// Metric configured for this session. Zero when none was set.
-        std::uint64_t SessionMetric() const { return session_metric_.load(); }
+        std::uint64_t SessionMetric() const { return session_metric_; }
 
         /**
          * @brief Metric written into advertisements on this session
@@ -207,7 +206,7 @@ namespace moq::fabric {
         bool connection_closed_{ false };
 
         /// Fabric-session metric. Zero leaves the node metric unchanged.
-        std::atomic<std::uint64_t> session_metric_{ 0 };
+        std::uint64_t session_metric_{ 0 };
 
         std::map<std::uint64_t, SubscribeNodeSet> sub_sns_;
         std::map<std::pair<PeerSessionId, SubscribeNodeSetId>, SubscribeNodeSet> peer_sns_;
@@ -215,9 +214,9 @@ namespace moq::fabric {
 
         std::shared_ptr<QuicStream> control_stream_;
         std::optional<std::uint64_t> control_stream_id_;
-        std::atomic<bool> control_stream_open_{ false };
+        bool control_stream_open_{ false };
         /// Object streams received from this peer that have not closed.
-        std::atomic<std::uint64_t> open_rx_streams_{ 0 };
+        std::uint64_t open_rx_streams_{ 0 };
         std::vector<uint8_t> controL_msg_buffer_;
         std::map<std::uint64_t, DataHeader> rx_stream_headers_;
         std::map<std::uint64_t, std::vector<uint8_t>> rx_pending_;
