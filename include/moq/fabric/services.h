@@ -5,8 +5,23 @@
 #include <filesystem>
 #include <functional>
 #include <string>
+#include <vector>
 
 namespace moq::fabric {
+
+    /**
+     * @brief Host name lookups that the fabric keeps off its network thread
+     *
+     * @details done may run on any thread. An empty list means the lookup failed.
+     */
+    class Resolver
+    {
+      public:
+        virtual ~Resolver() = default;
+
+        /// Numeric IPv4 or IPv6 addresses for host, in preference order.
+        virtual void Resolve(const std::string& host, std::function<void(std::vector<std::string> addresses)> done) = 0;
+    };
 
     /**
      * @brief File writes that the fabric keeps off its network thread

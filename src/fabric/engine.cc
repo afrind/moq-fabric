@@ -3,20 +3,12 @@
 #include "engine.h"
 #include "helper_thread.h"
 #include "name.h"
+#include "resolve.h"
 #include "version.h"
 
 #include "fabric/messages/data_header.h"
 
 #include <spdlog/sinks/stdout_color_sinks.h>
-
-// Host matching resolves names with getaddrinfo. On Windows those declarations
-// come from Winsock, which picoquic.h already includes. The POSIX headers are
-// not present there.
-#ifndef _WIN32
-#include <arpa/inet.h>
-#include <netdb.h>
-#include <sys/socket.h>
-#endif
 
 #include <algorithm>
 #include <cassert>
@@ -1471,9 +1463,16 @@ namespace moq::fabric {
         info_base_->SetLocalNode(node_info_.id);
         LoadSubscribeSequences();
 
+        resolver_ = config_.resolver;
         file_writer_ = config_.file_writer;
-        if (!file_writer_) {
-            file_writer_ = std::make_shared<HelperThread>();
+        if (!resolver_ || !file_writer_) {
+            auto helper = std::make_shared<HelperThread>();
+            if (!resolver_) {
+                resolver_ = helper;
+            }
+            if (!file_writer_) {
+                file_writer_ = helper;
+            }
         }
 
         endpoint_ = QuicEndpoint::Create(config_.tls_cert_filename,
@@ -1526,6 +1525,7 @@ namespace moq::fabric {
 
         // Joins the default helper after its queued writes. Their results are dropped once the
         // endpoint stops.
+        resolver_.reset();
         file_writer_.reset();
 
         if (endpoint_ != nullptr) {
@@ -1908,38 +1908,107 @@ namespace moq::fabric {
         SendKnownNodes(*session);
     }
 
-    bool Engine::CreatePeerSession(const std::string& host, uint16_t port, std::optional<std::uint64_t> metric)
+    bool Engine::CreatePeerSession(const std::string& host,
+                                   uint16_t port,
+                                   std::optional<std::uint64_t> metric,
+                                   bool skip_if_accepted)
     {
         auto peer_sess = std::make_shared<PeerSession>(false, config_, node_info_, host, port, *this);
         if (metric.has_value()) {
             peer_sess->SetSessionMetric(*metric);
         }
-        peer_sess->Connect();
-        auto key = peer_sess->GetSessionId();
 
-        bool duplicate{ false };
-        {
-            for (const auto& [_, session] : client_peer_sessions_) {
-                if (session && session->peer_host_ == host && session->peer_port_ == port) {
-                    duplicate = true;
-                    break;
-                }
-            }
-            if (!duplicate) {
-                if (key == 0) {
-                    key = next_placeholder_--;
-                }
-                client_peer_sessions_.emplace(key, peer_sess);
+        for (const auto& [_, session] : client_peer_sessions_) {
+            if (session && session->peer_host_ == peer_sess->peer_host_ && session->peer_port_ == port) {
+                return false;
             }
         }
 
-        if (duplicate) {
-            peer_sess->Disconnect();
-            return false;
-        }
-
-        peer_sess->Begin();
+        client_peer_sessions_.emplace(next_placeholder_--, peer_sess);
+        ResolveThenDial(peer_sess, skip_if_accepted);
         return true;
+    }
+
+    void Engine::ResolveThenDial(const std::shared_ptr<PeerSession>& session, bool skip_if_accepted)
+    {
+        if (!session->IsNamed()) {
+            StartDial(session);
+            return;
+        }
+
+        session->BeginResolve();
+        std::weak_ptr<PeerSession> weak = session;
+        resolver_->Resolve(
+          session->peer_host_,
+          OnNetworkThread(std::function<void(std::vector<std::string>)>(
+            [this, weak, skip_if_accepted](std::vector<std::string> addresses) {
+                auto session = weak.lock();
+                const bool still_dialed =
+                  session && std::any_of(client_peer_sessions_.begin(), client_peer_sessions_.end(), [&](const auto& entry) {
+                      return entry.second == session;
+                  });
+                if (stop_ || !still_dialed) {
+                    return;
+                }
+                if (addresses.empty()) {
+                    // The reconnect check resolves again on its next pass.
+                    SPDLOG_LOGGER_WARN(LOGGER, "Peer host {} does not resolve", session->peer_host_);
+                    session->MarkDisconnected();
+                    return;
+                }
+                session->SetAddresses(std::move(addresses));
+
+                if (skip_if_accepted) {
+                    std::vector<std::shared_ptr<PeerSession>> accepted;
+                    for (const auto& [_, inbound] : server_peer_sessions_) {
+                        if (inbound && session->Matches(inbound->peer_host_)) {
+                            accepted.push_back(inbound);
+                        }
+                    }
+                    if (!accepted.empty()) {
+                        const auto metric = session->SessionMetric();
+                        auto& redial = inbound_redial_[{ session->peer_host_, session->peer_port_ }];
+                        redial.addresses = session->Addresses();
+                        if (metric != 0) {
+                            redial.metric = metric;
+                            for (const auto& inbound : accepted) {
+                                UpdateSessionMetric(inbound, metric);
+                            }
+                        }
+                        std::erase_if(client_peer_sessions_, [&](const auto& entry) { return entry.second == session; });
+                        SPDLOG_LOGGER_INFO(LOGGER,
+                                           "Peer {} is already accepted as inbound",
+                                           PeerAddressText(session->peer_host_, session->peer_port_));
+                        return;
+                    }
+                }
+                StartDial(session);
+            })));
+    }
+
+    void Engine::StartDial(const std::shared_ptr<PeerSession>& session)
+    {
+        session->Connect();
+        Rekey(session);
+        session->Begin();
+    }
+
+    void Engine::Rekey(const std::shared_ptr<PeerSession>& session)
+    {
+        const auto it = std::find_if(client_peer_sessions_.begin(), client_peer_sessions_.end(), [&](const auto& entry) {
+            return entry.second == session;
+        });
+        if (it == client_peer_sessions_.end()) {
+            return;
+        }
+        auto key = session->GetSessionId();
+        if (key == 0) {
+            key = next_placeholder_--;
+        }
+        if (key != it->first) {
+            client_peer_sessions_.erase(it);
+            client_peer_sessions_.emplace(key, session);
+        }
     }
 
     void Engine::LoadSubscribeSequences()
@@ -2049,37 +2118,9 @@ namespace moq::fabric {
             }
         }
 
-        struct Rekey
-        {
-            PeerSessionId old_id{ 0 };
-            PeerSessionId new_id{ 0 };
-            std::shared_ptr<PeerSession> session;
-        };
-        std::vector<Rekey> rekey;
         for (const auto& sess : reconnect) {
-            const auto old_id = sess->GetSessionId();
-            // Reconnect opens a new connection, so the connection id changes.
-            SPDLOG_LOGGER_INFO(LOGGER, "Peer session {} disconnected, reconnecting", old_id);
-            sess->Connect();
-            const auto new_id = sess->GetSessionId();
-            if (new_id == 0) {
-                continue;
-            }
-            if (new_id != old_id) {
-                rekey.push_back(Rekey{ old_id, new_id, sess });
-            }
-            sess->Begin();
-        }
-
-        if (!rekey.empty()) {
-            for (const auto& item : rekey) {
-                const auto it = client_peer_sessions_.find(item.old_id);
-                if (it == client_peer_sessions_.end() || it->second != item.session) {
-                    continue;
-                }
-                client_peer_sessions_.erase(it);
-                client_peer_sessions_.try_emplace(item.new_id, item.session);
-            }
+            SPDLOG_LOGGER_INFO(LOGGER, "Peer {} disconnected, reconnecting", PeerAddressText(sess->peer_host_, sess->peer_port_));
+            ResolveThenDial(sess);
         }
 
         std::vector<PendingDial> pending;
@@ -2621,54 +2662,6 @@ namespace moq::fabric {
             }
             return host;
         }
-
-        std::set<std::string> HostNames(const std::string& host)
-        {
-            std::set<std::string> names;
-            const auto bare = StripHostBrackets(host);
-            if (!bare.empty()) {
-                names.insert(bare);
-            }
-
-            addrinfo hints{};
-            hints.ai_family = AF_UNSPEC;
-            hints.ai_socktype = SOCK_DGRAM;
-            addrinfo* result = nullptr;
-            if (getaddrinfo(bare.c_str(), nullptr, &hints, &result) != 0) {
-                return names;
-            }
-
-            for (auto* info = result; info != nullptr; info = info->ai_next) {
-                char text[INET6_ADDRSTRLEN] = {};
-                if (info->ai_family == AF_INET) {
-                    const auto* address = reinterpret_cast<sockaddr_in*>(info->ai_addr);
-                    inet_ntop(AF_INET, &address->sin_addr, text, sizeof(text));
-                } else if (info->ai_family == AF_INET6) {
-                    const auto* address = reinterpret_cast<sockaddr_in6*>(info->ai_addr);
-                    inet_ntop(AF_INET6, &address->sin6_addr, text, sizeof(text));
-                }
-                if (text[0] != '\0') {
-                    names.insert(text);
-                }
-            }
-            freeaddrinfo(result);
-            return names;
-        }
-
-        bool HostsMatch(const std::string& left, const std::string& right)
-        {
-            if (left == right) {
-                return true;
-            }
-            const auto names = HostNames(left);
-            const auto other = HostNames(right);
-            for (const auto& name : names) {
-                if (other.contains(name)) {
-                    return true;
-                }
-            }
-            return false;
-        }
     } // namespace
 
     std::string Engine::PeerAddressText(const std::string& host, std::uint16_t port)
@@ -2681,53 +2674,36 @@ namespace moq::fabric {
 
     std::vector<Engine::LocatedPeer> Engine::LocatePeers(const std::string& host, std::uint16_t port)
     {
-        struct Candidate
-        {
-            std::shared_ptr<PeerSession> session;
-            PeerSessionId key{ 0 };
-            bool inbound{ false };
-            std::string host;
-            std::uint16_t port{ 0 };
-        };
-
-        std::vector<Candidate> candidates;
-        {
-            candidates.reserve(server_peer_sessions_.size() + client_peer_sessions_.size());
-            for (const auto& [key, session] : server_peer_sessions_) {
-                if (session) {
-                    candidates.push_back(Candidate{ session, key, true, session->peer_host_, session->peer_port_ });
-                }
-            }
-            for (const auto& [key, session] : client_peer_sessions_) {
-                if (session) {
-                    candidates.push_back(Candidate{ session, key, false, session->peer_host_, session->peer_port_ });
-                }
+        // The addresses host stands for: itself when numeric, and what dialed sessions by that name
+        // resolved to. No lookup runs here.
+        const auto bare = StripHostBrackets(host);
+        std::vector<std::string> wanted;
+        if (auto address = CanonicalAddress(bare)) {
+            wanted.push_back(std::move(*address));
+        }
+        for (const auto& [_, session] : client_peer_sessions_) {
+            if (session && session->peer_host_ == bare) {
+                wanted.insert(wanted.end(), session->Addresses().begin(), session->Addresses().end());
             }
         }
 
-        const auto wanted = HostNames(host);
         std::vector<LocatedPeer> found;
-        for (const auto& candidate : candidates) {
-            const auto have = HostNames(candidate.host);
-            bool same_host = wanted.contains(candidate.host) || have.contains(host);
-            if (!same_host) {
-                for (const auto& name : wanted) {
-                    if (have.contains(name)) {
-                        same_host = true;
-                        break;
-                    }
-                }
+        auto consider = [&](PeerSessionId key, const std::shared_ptr<PeerSession>& session, bool inbound) {
+            if (!session) {
+                return;
             }
-            if (!same_host) {
-                continue;
+            const bool same_host =
+              session->peer_host_ == bare ||
+              std::any_of(wanted.begin(), wanted.end(), [&](const auto& address) { return session->Matches(address); });
+            if (same_host) {
+                found.push_back(LocatedPeer{ session, key, inbound, session->peer_port_ == port });
             }
-
-            LocatedPeer peer;
-            peer.session = candidate.session;
-            peer.key = candidate.key;
-            peer.inbound = candidate.inbound;
-            peer.exact = candidate.port == port;
-            found.push_back(std::move(peer));
+        };
+        for (const auto& [key, session] : server_peer_sessions_) {
+            consider(key, session, true);
+        }
+        for (const auto& [key, session] : client_peer_sessions_) {
+            consider(key, session, false);
         }
         return found;
     }
@@ -2799,99 +2775,46 @@ namespace moq::fabric {
     void Engine::ReconnectDialed(const std::shared_ptr<PeerSession>& session, PeerSessionId map_key)
     {
         RetireSession(session, map_key, false);
-        session->Connect();
-        auto new_id = session->GetSessionId();
-
-        {
-            const auto it = client_peer_sessions_.find(map_key);
-            if (it != client_peer_sessions_.end() && it->second == session) {
-                client_peer_sessions_.erase(it);
-                if (new_id == 0) {
-                    new_id = next_placeholder_--;
-                }
-                client_peer_sessions_.emplace(new_id, session);
-            }
-        }
-
-        session->Begin();
+        ResolveThenDial(session);
     }
 
-    void Engine::DialAfterInboundLoss(const std::string& remote_host)
-    {
-        std::vector<std::pair<std::pair<std::string, std::uint16_t>, std::optional<std::uint64_t>>> redial;
-        std::vector<std::pair<std::string, std::uint16_t>> dialed;
+    namespace {
+        bool Contains(const std::vector<std::string>& addresses, const std::string& address)
         {
-            redial.reserve(inbound_redial_.size());
-            for (const auto& entry : inbound_redial_) {
-                redial.push_back(entry);
-            }
-            dialed.reserve(client_peer_sessions_.size());
-            for (const auto& [_, session] : client_peer_sessions_) {
-                if (session) {
-                    dialed.emplace_back(session->peer_host_, session->peer_port_);
-                }
-            }
+            return std::find(addresses.begin(), addresses.end(), address) != addresses.end();
         }
+    }
 
-        std::vector<std::pair<std::string, std::uint16_t>> drop;
-        std::vector<PendingDial> dial;
-        for (const auto& [endpoint, metric] : redial) {
-            if (!HostsMatch(endpoint.first, remote_host)) {
+    void Engine::DialAfterInboundLoss(const std::string& remote_address)
+    {
+        for (auto it = inbound_redial_.begin(); it != inbound_redial_.end();) {
+            const auto& [endpoint, redial] = *it;
+            if (!Contains(redial.addresses, remote_address)) {
+                ++it;
                 continue;
             }
-            bool already_dialed{ false };
-            for (const auto& existing : dialed) {
-                if (existing.second == endpoint.second && HostsMatch(existing.first, endpoint.first)) {
-                    already_dialed = true;
-                    break;
-                }
-            }
-            drop.push_back(endpoint);
+
+            const bool already_dialed =
+              std::any_of(client_peer_sessions_.begin(), client_peer_sessions_.end(), [&](const auto& entry) {
+                  const auto& session = entry.second;
+                  return session && session->peer_port_ == endpoint.second &&
+                         (session->peer_host_ == endpoint.first || session->Matches(remote_address));
+              });
             if (!already_dialed) {
-                dial.push_back(PendingDial{ endpoint.first, endpoint.second, metric });
+                SPDLOG_LOGGER_INFO(LOGGER,
+                                   "Dialing peer {} after the inbound session closed",
+                                   PeerAddressText(endpoint.first, endpoint.second));
+                pending_dials_.push_back(PendingDial{ endpoint.first, endpoint.second, redial.metric });
             }
-        }
-
-        if (!drop.empty()) {
-            for (const auto& item : drop) {
-                inbound_redial_.erase(item);
-            }
-        }
-
-        if (dial.empty()) {
-            return;
-        }
-
-        for (const auto& item : dial) {
-            SPDLOG_LOGGER_INFO(
-              LOGGER, "Dialing peer {} after the inbound session closed", PeerAddressText(item.host, item.port));
-            pending_dials_.push_back(item);
+            it = inbound_redial_.erase(it);
         }
     }
 
-    void Engine::EraseRedial(const std::string& host)
+    void Engine::EraseRedial(const std::string& address)
     {
-        std::vector<std::pair<std::string, std::uint16_t>> redial;
-        {
-            redial.reserve(inbound_redial_.size());
-            for (const auto& [endpoint, _] : inbound_redial_) {
-                redial.push_back(endpoint);
-            }
-        }
-
-        std::vector<std::pair<std::string, std::uint16_t>> drop;
-        for (const auto& item : redial) {
-            if (HostsMatch(item.first, host)) {
-                drop.push_back(item);
-            }
-        }
-        if (drop.empty()) {
-            return;
-        }
-
-        for (const auto& item : drop) {
-            inbound_redial_.erase(item);
-        }
+        std::erase_if(inbound_redial_, [&](const auto& entry) {
+            return entry.first.first == address || Contains(entry.second.addresses, address);
+        });
     }
 
     PeerAdminResult Engine::AddPeer(const std::string& host, std::uint16_t port, std::optional<std::uint64_t> metric)
@@ -2930,10 +2853,14 @@ namespace moq::fabric {
                 }
             }
             {
-                const auto [it, inserted] = inbound_redial_.try_emplace({ address, port }, std::nullopt);
-                (void)inserted;
+                auto& redial = inbound_redial_[{ address, port }];
+                for (const auto& peer : found) {
+                    if (peer.inbound && peer.session && !Contains(redial.addresses, peer.session->peer_host_)) {
+                        redial.addresses.push_back(peer.session->peer_host_);
+                    }
+                }
                 if (metric.has_value()) {
-                    it->second = metric;
+                    redial.metric = metric;
                 }
             }
             result.ok = true;
@@ -2943,7 +2870,7 @@ namespace moq::fabric {
             return result;
         }
 
-        if (!CreatePeerSession(address, port, metric)) {
+        if (!CreatePeerSession(address, port, metric, true)) {
             result.message = "duplicate peer " + text;
             SPDLOG_LOGGER_WARN(LOGGER, "{}", result.message);
             return result;
@@ -2976,7 +2903,7 @@ namespace moq::fabric {
         {
             const auto it = inbound_redial_.find({ address, port });
             if (it != inbound_redial_.end()) {
-                it->second = metric;
+                it->second.metric = metric;
                 remembered = true;
             }
         }
