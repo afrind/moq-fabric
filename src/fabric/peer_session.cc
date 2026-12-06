@@ -3,6 +3,7 @@
 #include "peer_session.h"
 #include "common.h"
 #include "engine.h"
+#include "resolve.h"
 
 #define LOGGER config_.logger
 #include "fabric/messages/connect.h"
@@ -10,6 +11,7 @@
 #include "fabric/messages/node_info.h"
 #include "fabric/messages/subscribe_info.h"
 
+#include <algorithm>
 #include <chrono>
 #include <iomanip>
 #include <sstream>
@@ -31,8 +33,21 @@ namespace moq::fabric {
       , is_inbound_(is_inbound)
     {
         controL_msg_buffer_.reserve(kControlMessageBufferSize);
+        if (peer_host_.size() >= 2 && peer_host_.front() == '[' && peer_host_.back() == ']') {
+            peer_host_ = peer_host_.substr(1, peer_host_.size() - 2);
+        }
+        if (auto address = CanonicalAddress(peer_host_)) {
+            addresses_.push_back(std::move(*address));
+        } else {
+            named_ = true;
+        }
 
         SPDLOG_LOGGER_DEBUG(LOGGER, "Starting peer session");
+    }
+
+    bool PeerSession::Matches(const std::string& address) const
+    {
+        return std::find(addresses_.begin(), addresses_.end(), address) != addresses_.end();
     }
 
     PeerSession::~PeerSession()
@@ -217,7 +232,11 @@ namespace moq::fabric {
             if (!manager_.endpoint_) {
                 throw std::runtime_error("fabric endpoint is not running");
             }
-            connection_ = manager_.endpoint_->Dial(peer_host_, peer_port_, Handlers());
+            if (addresses_.empty()) {
+                throw std::runtime_error("the host has not resolved");
+            }
+            const auto server_name = named_ ? peer_host_ : std::string("localhost");
+            connection_ = manager_.endpoint_->Dial(addresses_.front(), peer_port_, server_name, Handlers());
         } catch (const std::exception& e) {
             SPDLOG_LOGGER_ERROR(LOGGER, "Failed to connect to peer {}:{} ({})", peer_host_, peer_port_, e.what());
             status_ = StatusValue::kDisconnected;

@@ -184,7 +184,7 @@ struct PeerAdminResult {
 | `SetPeerMetric` | Stores `metric` on the matching dialed session and on any accepted session from that host. The session value is written into this node's advertisements on that session when it is greater than `node_metric`. When the advertised cost changes, best paths are recomputed and the new cost is advertised again. An address with no session and no remembered inbound dial uses the same does-not-exist message. A remembered address keeps the new metric for the later dial. Success sets `action` to `metric` and `message` to `Set peer <host>:<port> metric to <metric>`. |
 | `RestartPeer` | Drops the connection and its forwarding state. A dialed peer is connected again. An accepted peer is disconnected, and a remembered address is dialed after that inbound session closes. Success sets `action` to `restarted`. `message` is one sentence per matching session, joined by `. `. A session that is already down contributes `Peer <host>:<port> is not connected`. A dialed restart contributes `Restarted peer <host>:<port>`. An accepted restart contributes `Disconnected peer <host>:<port> because it was accepted as inbound`. |
 
-A host that does not resolve is logged, left disconnected, and dialed again on the reconnect interval. These four calls do not throw for a duplicate, a missing address, or a resolve failure.
+A hostname resolves through `Config::resolver`, off the network thread, before each dial. When `resolver` is unset, a helper thread runs `getaddrinfo`. A peer added by name sends that name as the TLS server name. A host that does not resolve is logged, left disconnected, and resolved again on the reconnect interval. These four calls do not throw for a duplicate, a missing address, or a resolve failure.
 
 ```cpp
 const auto added = peers.AddPeer("10.1.2.3", 33434, /*metric=*/150);
@@ -693,7 +693,7 @@ Pass certificate and key paths. `make cert` writes a development pair under `bui
 
 `PeerManager`'s constructor throws `std::runtime_error` when the QUIC context cannot be created, the network thread cannot start, or the listen port cannot be bound. A missing or unreadable certificate or key produces `Failed to create picoquic context; check the certificate and key files`. A port already in use produces `picoquic network thread failed to bind`.
 
-An outbound host that does not resolve is logged as `Failed to connect to peer`, left disconnected, and dialed again on `check_interval_ms`. `AddPeer` still returns `ok == true` for that address. `AddPeer`, `RemovePeer`, `SetPeerMetric`, and `RestartPeer` leave `ok` false for a duplicate or a missing address and put the reason in `message`.
+An outbound host that does not resolve is logged as `Peer host <host> does not resolve`, left disconnected, and resolved again on `check_interval_ms`. `AddPeer` still returns `ok == true` for that address. `AddPeer`, `RemovePeer`, `SetPeerMetric`, and `RestartPeer` leave `ok` false for a duplicate or a missing address and put the reason in `message`.
 
 ```cpp
 try {

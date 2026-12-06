@@ -124,8 +124,9 @@ namespace moq::fabric {
 
         std::shared_ptr<spdlog::logger> logger;
 
-        /// File writes run here, off the network thread. When unset, the library runs them on a
-        /// helper thread.
+        /// Host name lookups and file writes run here, off the network thread. When either is
+        /// unset, the library runs it on one helper thread.
+        std::shared_ptr<Resolver> resolver;
         std::shared_ptr<FileWriter> file_writer;
     };
 

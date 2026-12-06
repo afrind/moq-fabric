@@ -47,8 +47,17 @@ namespace moq::fabric {
 
         ~PeerSession();
 
-        /// Dial the peer. Inbound sessions are already accepted.
+        /// Dial the first resolved address. Inbound sessions are already accepted.
         void Connect();
+
+        /// True when the host is a name that needs the resolver. A numeric host resolves at once.
+        bool IsNamed() const { return named_; }
+        const std::vector<std::string>& Addresses() const { return addresses_; }
+        void SetAddresses(std::vector<std::string> addresses) { addresses_ = std::move(addresses); }
+        /// True when address is one that the host resolved to.
+        bool Matches(const std::string& address) const;
+        /// Marks a dial that is waiting for the resolver, so the reconnect check skips it.
+        void BeginResolve() { status_ = StatusValue::kConnecting; }
 
         /// Start the handshake after the session is stored by its id.
         void Begin();
@@ -184,6 +193,7 @@ namespace moq::fabric {
         QuicConnection::Handlers Handlers();
 
       public:
+        /// As configured or added, which can be a name.
         std::string peer_host_;
         uint16_t peer_port_{ 0 };
         const Config& config_;
@@ -203,6 +213,9 @@ namespace moq::fabric {
         StatusValue status_{ StatusValue::kConnecting };
 
         bool is_inbound_{ false };
+        bool named_{ false };
+        /// Canonical numeric addresses for peer_host_. The first one is dialed.
+        std::vector<std::string> addresses_;
         bool connection_closed_{ false };
 
         /// Fabric-session metric. Zero leaves the node metric unchanged.

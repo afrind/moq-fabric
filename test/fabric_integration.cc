@@ -1146,6 +1146,157 @@ TEST_CASE("An accepted peer added by address is dialed when its inbound session 
     Exchange(a, MakeTrack("edge-a", "object"), Bytes("from-a"), b, MakeTrack("edge-b", "object"), Bytes("from-b"));
 }
 
+namespace {
+    /// Answers from a fixed table. A name can fail a set number of lookups before it resolves.
+    class TableResolver : public Resolver
+    {
+      public:
+        void Resolve(const std::string& host, std::function<void(std::vector<std::string> addresses)> done) override
+        {
+            std::vector<std::string> addresses;
+            {
+                std::lock_guard lock(mu);
+                ++lookups[host];
+                if (failures[host] > 0) {
+                    --failures[host];
+                } else if (const auto it = table.find(host); it != table.end()) {
+                    addresses = it->second;
+                }
+            }
+            done(std::move(addresses));
+        }
+
+        int Lookups(const std::string& host)
+        {
+            std::lock_guard lock(mu);
+            return lookups[host];
+        }
+
+        std::mutex mu;
+        std::map<std::string, std::vector<std::string>> table;
+        std::map<std::string, int> failures;
+        std::map<std::string, int> lookups;
+    };
+
+    std::unique_ptr<PeerManager> MakeNode(const std::string& node_id,
+                                          const TestIdentity& identity,
+                                          std::shared_ptr<Resolver> resolver)
+    {
+        Config config;
+        config.node_id = node_id;
+        config.listen_port = EphemeralPort();
+        config.tls_cert_filename = identity.cert();
+        config.tls_key_filename = identity.key();
+        config.check_interval_ms = 2000;
+        config.resolver = std::move(resolver);
+        return std::make_unique<PeerManager>(config);
+    }
+
+    bool WaitConnectedHost(PeerManager& node, const std::string& host, std::chrono::milliseconds timeout)
+    {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        while (std::chrono::steady_clock::now() < deadline) {
+            for (const auto& peer : node.Peers()) {
+                if (peer.host == host && peer.status == PeerLinkStatus::kConnected && peer.identified) {
+                    return true;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        return false;
+    }
+} // namespace
+
+TEST_CASE("A peer added by name connects and reports that name")
+{
+    const TestIdentity identity;
+
+    Relay listener("edge-a", NodeType::kEdge, {}, identity);
+    Relay dialer("edge-b", NodeType::kEdge, {}, identity);
+
+    const auto added = dialer.Add("localhost", listener.port());
+    REQUIRE_MESSAGE(added.ok, added.message);
+    CHECK(WaitConnectedHost(dialer.node(), "localhost", kWait));
+    CHECK_FALSE(dialer.Add("localhost", listener.port()).ok);
+}
+
+TEST_CASE("A name that resolves to an accepted peer is remembered for redial")
+{
+    const TestIdentity identity;
+
+    Relay a("edge-a", NodeType::kEdge, {}, identity);
+    Relay b("edge-b", NodeType::kEdge, { { "127.0.0.1", a.port() } }, identity);
+    REQUIRE(a.WaitConnectedTo("edge-b", PeerOrigin::kAccepted, kWait));
+
+    const auto added = a.Add("localhost", b.port());
+    REQUIRE_MESSAGE(added.ok, added.message);
+    // Once the name resolves, the dial turns into a remembered redial. Only the accepted session remains.
+    CHECK(a.WaitPeer([&](const PeerSnapshot&) { return a.node().Peers().size() == 1; }, kWait));
+
+    const auto removed = b.Remove("127.0.0.1", a.port());
+    REQUIRE_MESSAGE(removed.ok, removed.message);
+    CHECK(WaitConnectedHost(a.node(), "localhost", kWait));
+}
+
+TEST_CASE("Peer names resolve through the configured resolver")
+{
+    const TestIdentity identity;
+    auto resolver = std::make_shared<TableResolver>();
+    resolver->table["fabric-peer.test"] = { "127.0.0.1" };
+
+    Relay listener("edge-a", NodeType::kEdge, {}, identity);
+    auto node = MakeNode("edge-b", identity, resolver);
+
+    const auto added = node->AddPeer("fabric-peer.test", listener.port());
+    REQUIRE_MESSAGE(added.ok, added.message);
+    CHECK(WaitConnectedHost(*node, "fabric-peer.test", kWait));
+    CHECK(resolver->Lookups("fabric-peer.test") >= 1);
+}
+
+TEST_CASE("A name that fails to resolve is looked up again on the next check")
+{
+    const TestIdentity identity;
+    auto resolver = std::make_shared<TableResolver>();
+    resolver->table["fabric-peer.test"] = { "127.0.0.1" };
+    resolver->failures["fabric-peer.test"] = 1;
+
+    Relay listener("edge-a", NodeType::kEdge, {}, identity);
+    auto node = MakeNode("edge-b", identity, resolver);
+
+    const auto added = node->AddPeer("fabric-peer.test", listener.port());
+    REQUIRE_MESSAGE(added.ok, added.message);
+    CHECK(WaitConnectedHost(*node, "fabric-peer.test", kWait));
+    CHECK(resolver->Lookups("fabric-peer.test") >= 2);
+}
+
+TEST_CASE("A lookup that never answers does not hold up other peers")
+{
+    class SilentResolver : public Resolver
+    {
+      public:
+        void Resolve(const std::string&, std::function<void(std::vector<std::string>)> done) override
+        {
+            std::lock_guard lock(mu);
+            pending.push_back(std::move(done));
+        }
+
+        std::mutex mu;
+        std::vector<std::function<void(std::vector<std::string>)>> pending;
+    };
+
+    const TestIdentity identity;
+    auto resolver = std::make_shared<SilentResolver>();
+    Relay listener("edge-a", NodeType::kEdge, {}, identity);
+    auto node = MakeNode("edge-b", identity, resolver);
+
+    const auto start = std::chrono::steady_clock::now();
+    CHECK(node->AddPeer("never-answers.test", 4433).ok);
+    CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(1));
+
+    REQUIRE(node->AddPeer("127.0.0.1", listener.port()).ok);
+    CHECK(WaitConnectedHost(*node, "127.0.0.1", kWait));
+}
+
 TEST_CASE("Peers reports origin, address, and RTT for both ends")
 {
     const TestIdentity identity;

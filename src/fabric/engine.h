@@ -134,9 +134,17 @@ namespace moq::fabric {
         /// Forwards a same-sequence subscribe toward the track publisher. One hop, so a mesh
         /// does not circulate the replay. The publisher notifies its delegate and stops.
         void RelayLiveSubscribe(PeerSessionId from, SubscribeInfo& subscribe_info);
+        /// skip_if_accepted turns the dial into a remembered redial when the resolved host is already
+        /// accepted, which is what AddPeer does for a numeric host.
         bool CreatePeerSession(const std::string& host,
                                uint16_t port,
-                               std::optional<std::uint64_t> metric = std::nullopt);
+                               std::optional<std::uint64_t> metric = std::nullopt,
+                               bool skip_if_accepted = false);
+        /// Resolves a named host through the resolver, then dials. A numeric host dials at once.
+        void ResolveThenDial(const std::shared_ptr<PeerSession>& session, bool skip_if_accepted = false);
+        void StartDial(const std::shared_ptr<PeerSession>& session);
+        /// Moves a dialed session to the map key that matches its connection id.
+        void Rekey(const std::shared_ptr<PeerSession>& session);
         void UpdateSessionMetric(const std::shared_ptr<PeerSession>& session, std::uint64_t metric);
         /// Run path selection again after a session metric changes and move subscribers whose next hop changed.
         void RecomputeBestPaths();
@@ -155,7 +163,7 @@ namespace moq::fabric {
         void RetireSession(const std::shared_ptr<PeerSession>& session, PeerSessionId map_key, bool erase);
         void ReconnectDialed(const std::shared_ptr<PeerSession>& session, PeerSessionId map_key);
         void DialAfterInboundLoss(const std::string& remote_host);
-        void EraseRedial(const std::string& host);
+        void EraseRedial(const std::string& address);
         static std::string PeerAddressText(const std::string& host, std::uint16_t port);
 
         void PropagateNodeInfo(const NodeInfo& node_info, bool withdraw = false);
@@ -212,8 +220,15 @@ namespace moq::fabric {
         std::map<PeerSessionId, std::shared_ptr<PeerSession>> server_peer_sessions_;
         std::map<PeerSessionId, std::shared_ptr<PeerSession>> client_peer_sessions_;
 
-        /// Accepted peers to dial if their inbound session closes. The value is the session metric.
-        std::map<std::pair<std::string, std::uint16_t>, std::optional<std::uint64_t>> inbound_redial_;
+        struct RedialPeer
+        {
+            std::optional<std::uint64_t> metric;
+            /// The addresses that the host resolved to. An inbound session from one of them is this peer.
+            std::vector<std::string> addresses;
+        };
+
+        /// Accepted peers to dial if their inbound session closes, by host as added and port.
+        std::map<std::pair<std::string, std::uint16_t>, RedialPeer> inbound_redial_;
 
         struct PendingDial
         {
@@ -243,6 +258,7 @@ namespace moq::fabric {
         Executor::TimerId sequence_timer_{};
         Executor::TimerId peer_timer_{};
 
+        std::shared_ptr<Resolver> resolver_;
         std::shared_ptr<FileWriter> file_writer_;
         /// What the sequence file holds. Empty when unknown, such as after a failed write.
         std::optional<std::vector<SavedSubscribeSequence>> saved_sequences_;

@@ -473,17 +473,19 @@ namespace moq::fabric {
         return 0;
     }
 
-    std::shared_ptr<QuicConnection> QuicEndpoint::Dial(const std::string& host,
+    std::shared_ptr<QuicConnection> QuicEndpoint::Dial(const std::string& address_text,
                                                        uint16_t port,
+                                                       const std::string& server_name,
                                                        QuicConnection::Handlers handlers)
     {
         assert(OnNetworkThread());
         sockaddr_storage address{};
         int is_name = 0;
-        if (picoquic_get_server_address(host.c_str(), port, &address, &is_name) != 0 || address.ss_family == 0) {
-            throw std::runtime_error("Failed to resolve peer " + host);
+        // A numeric address parses with inet_pton, so this does not wait on DNS.
+        if (picoquic_get_server_address(address_text.c_str(), port, &address, &is_name) != 0 || is_name != 0 ||
+            address.ss_family == 0) {
+            throw std::runtime_error("Not a numeric address: " + address_text);
         }
-        const char* sni = is_name ? host.c_str() : "localhost";
 
         picoquic_cnx_t* cnx = picoquic_create_cnx(quic_,
                                                   picoquic_null_connection_id,
@@ -491,7 +493,7 @@ namespace moq::fabric {
                                                   reinterpret_cast<struct sockaddr*>(&address),
                                                   picoquic_current_time(),
                                                   0,
-                                                  sni,
+                                                  server_name.c_str(),
                                                   kAlpn,
                                                   1);
         if (cnx == nullptr) {

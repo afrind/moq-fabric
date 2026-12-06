@@ -18,12 +18,14 @@ namespace moq::fabric {
     bool ReplaceFile(const std::filesystem::path& path, const std::string& contents);
 
     /**
-     * @brief The default FileWriter
+     * @brief The default Resolver and FileWriter
      *
-     * @details One thread runs writes in the order they arrive. Destruction finishes the queued
-     *      writes, then joins the thread.
+     * @details One thread runs lookups and writes in the order they arrive. Destruction finishes the
+     *      queued work, then joins the thread.
      */
-    class HelperThread final : public FileWriter
+    class HelperThread final
+      : public Resolver
+      , public FileWriter
     {
       public:
         HelperThread();
@@ -32,6 +34,7 @@ namespace moq::fabric {
         HelperThread(const HelperThread&) = delete;
         HelperThread& operator=(const HelperThread&) = delete;
 
+        void Resolve(const std::string& host, std::function<void(std::vector<std::string> addresses)> done) override;
         void Write(std::filesystem::path path, std::string contents, std::function<void(bool ok)> done) override;
 
       private:

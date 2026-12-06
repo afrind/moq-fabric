@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 #include "helper_thread.h"
+#include "resolve.h"
 
 #include <fstream>
 #include <system_error>
@@ -50,6 +51,11 @@ namespace moq::fabric {
         }
         cv_.notify_one();
         thread_.join();
+    }
+
+    void HelperThread::Resolve(const std::string& host, std::function<void(std::vector<std::string> addresses)> done)
+    {
+        Enqueue([host, done = std::move(done)] { done(ResolveHost(host)); });
     }
 
     void HelperThread::Write(std::filesystem::path path, std::string contents, std::function<void(bool ok)> done)

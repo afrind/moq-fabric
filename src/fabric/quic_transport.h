@@ -121,8 +121,11 @@ namespace moq::fabric {
                                                     uint16_t port,
                                                     AcceptFn on_accept);
 
-        /// Network thread only. Throws when the host does not resolve.
-        std::shared_ptr<QuicConnection> Dial(const std::string& host, uint16_t port, QuicConnection::Handlers handlers);
+        /// Network thread only. Throws when address is not numeric.
+        std::shared_ptr<QuicConnection> Dial(const std::string& address,
+                                             uint16_t port,
+                                             const std::string& server_name,
+                                             QuicConnection::Handlers handlers);
 
         void Shutdown();
         ~QuicEndpoint();

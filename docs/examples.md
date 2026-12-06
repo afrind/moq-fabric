@@ -342,7 +342,7 @@ The binaries cover announce, subscribe, datagram `SendData`, and the delegate ca
 | `private key does not match the certificate` | `--key` is a different key, or the PEM is encrypted. |
 | `pass --peer host:port` | The producer or subscriber has nobody to dial. |
 | `picoquic network thread failed to bind` | `--listen` is already taken. Pick another port. |
-| `Failed to resolve peer` | `--peer` host does not resolve. |
+| `Peer host <host> does not resolve` | `--peer` host does not resolve. The relay keeps trying on the reconnect interval. |
 | `Failed to create picoquic context; check the certificate and key files` | The library could not load the pair. The example check normally reports the specific problem first. |
 
 `Announce`, `Subscribe`, and `SendData` do not throw when the peer is not up yet or when nobody is subscribed. They update local state, or they do nothing, until a session and a subscribe exist.
