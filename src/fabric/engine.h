@@ -227,12 +227,26 @@ namespace moq::fabric {
         // Parentheses stop a Windows max macro from rewriting this call.
         PeerSessionId next_placeholder_{ (std::numeric_limits<PeerSessionId>::max)() };
 
+        /// Wraps fn so that it runs on the network thread. A call after shutdown is dropped.
+        template<typename... Args>
+        std::function<void(Args...)> OnNetworkThread(std::function<void(Args...)> fn)
+        {
+            return [endpoint = std::weak_ptr<QuicEndpoint>(endpoint_), fn = std::move(fn)](Args... args) {
+                if (auto live = endpoint.lock()) {
+                    live->GetExecutor().Post([fn, args...] { fn(args...); });
+                }
+            };
+        }
+
         std::shared_ptr<QuicEndpoint> endpoint_;
         Executor* executor_{ nullptr };
         Executor::TimerId sequence_timer_{};
         Executor::TimerId peer_timer_{};
-        /// What the sequence file holds.
-        std::vector<SavedSubscribeSequence> saved_sequences_;
+
+        std::shared_ptr<FileWriter> file_writer_;
+        /// What the sequence file holds. Empty when unknown, such as after a failed write.
+        std::optional<std::vector<SavedSubscribeSequence>> saved_sequences_;
+        bool sequence_write_pending_{ false };
     };
 
 } // namespace moq::fabric
