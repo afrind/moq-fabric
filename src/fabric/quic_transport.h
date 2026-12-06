@@ -82,8 +82,6 @@ namespace moq::fabric {
         void Reset(uint64_t stream_id);
         void StopSending(uint64_t stream_id);
         void Close();
-        // Join this connection's packet loop. Client dials own the loop; the server loop is shared.
-        void StopEndpoint();
         void Start();
 
       private:
@@ -117,7 +115,8 @@ namespace moq::fabric {
     /**
      * @brief picoquic instance and its packet loop
      *
-     * @details A server endpoint accepts many connections. A client endpoint dials one peer.
+     * @details One endpoint per engine. It accepts peers and dials peers from the same context and
+     *      socket. picoquic tells the connections apart by connection ID.
      *      Certificate and key are file paths. They are never embedded.
      */
     class QuicEndpoint : public std::enable_shared_from_this<QuicEndpoint>
@@ -125,16 +124,13 @@ namespace moq::fabric {
       public:
         using AcceptFn = std::function<void(const std::shared_ptr<QuicConnection>&)>;
 
-        static std::shared_ptr<QuicEndpoint> Listen(const std::string& cert_file,
+        static std::shared_ptr<QuicEndpoint> Create(const std::string& cert_file,
                                                     const std::string& key_file,
                                                     uint16_t port,
                                                     AcceptFn on_accept);
 
-        static std::shared_ptr<QuicConnection> Dial(const std::string& cert_file,
-                                                    const std::string& key_file,
-                                                    const std::string& host,
-                                                    uint16_t port,
-                                                    QuicConnection::Handlers handlers);
+        /// Throws when the host does not resolve.
+        std::shared_ptr<QuicConnection> Dial(const std::string& host, uint16_t port, QuicConnection::Handlers handlers);
 
         void Shutdown();
         ~QuicEndpoint();
@@ -144,7 +140,7 @@ namespace moq::fabric {
       private:
         friend class QuicConnection;
 
-        QuicEndpoint(std::string cert_file, std::string key_file, uint16_t port, bool server, AcceptFn on_accept);
+        QuicEndpoint(std::string cert_file, std::string key_file, uint16_t port, AcceptFn on_accept);
 
         void StartThread();
         void Drain();
@@ -169,7 +165,6 @@ namespace moq::fabric {
         std::string cert_file_;
         std::string key_file_;
         uint16_t port_{ 0 };
-        bool server_{ false };
         AcceptFn on_accept_;
 
         picoquic_quic_t* quic_{ nullptr };

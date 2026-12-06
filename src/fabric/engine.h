@@ -229,7 +229,7 @@ namespace moq::fabric {
         // Parentheses stop a Windows max macro from rewriting this call.
         PeerSessionId next_placeholder_{ (std::numeric_limits<PeerSessionId>::max)() };
 
-        std::shared_ptr<QuicEndpoint> server_endpoint_;
+        std::shared_ptr<QuicEndpoint> endpoint_;
         std::thread check_thr_;
         /// What the sequence file holds.
         std::vector<SavedSubscribeSequence> saved_sequences_;

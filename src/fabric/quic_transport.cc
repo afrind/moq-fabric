@@ -261,14 +261,6 @@ namespace moq::fabric {
         }
     }
 
-    void QuicConnection::StopEndpoint()
-    {
-        if (!endpoint_) {
-            return;
-        }
-        endpoint_->Shutdown();
-    }
-
     int QuicConnection::Callback(picoquic_cnx_t*,
                                  uint64_t stream_id,
                                  uint8_t* bytes,
@@ -334,6 +326,10 @@ namespace moq::fabric {
                 if (!closed_notified_) {
                     closed_notified_ = true;
                     closing_ = true;
+                    // picoquic keeps the connection and calls back after this object can be freed.
+                    if (cnx_ != nullptr) {
+                        picoquic_set_callback(cnx_, nullptr, nullptr);
+                    }
                     cnx_ = nullptr;
                     auto self = shared_from_this();
                     if (handlers.on_closed) {
@@ -349,15 +345,10 @@ namespace moq::fabric {
         return 0;
     }
 
-    QuicEndpoint::QuicEndpoint(std::string cert_file,
-                               std::string key_file,
-                               uint16_t port,
-                               bool server,
-                               AcceptFn on_accept)
+    QuicEndpoint::QuicEndpoint(std::string cert_file, std::string key_file, uint16_t port, AcceptFn on_accept)
       : cert_file_(std::move(cert_file))
       , key_file_(std::move(key_file))
       , port_(port)
-      , server_(server)
       , on_accept_(std::move(on_accept))
     {
         uint8_t reset_seed[PICOQUIC_RESET_SECRET_SIZE];
@@ -366,13 +357,14 @@ namespace moq::fabric {
             byte = static_cast<uint8_t>(random());
         }
 
-        quic_ = picoquic_create(server_ ? 100 : 4,
+        // The limit covers dialed connections as well as accepted ones.
+        quic_ = picoquic_create(100,
                                 cert_file_.empty() ? nullptr : cert_file_.c_str(),
                                 key_file_.empty() ? nullptr : key_file_.c_str(),
                                 nullptr,
                                 kAlpn,
-                                server_ ? &QuicEndpoint::ServerCallback : nullptr,
-                                server_ ? this : nullptr,
+                                &QuicEndpoint::ServerCallback,
+                                this,
                                 nullptr,
                                 nullptr,
                                 reset_seed,
@@ -398,13 +390,13 @@ namespace moq::fabric {
         active_ = true;
     }
 
-    std::shared_ptr<QuicEndpoint> QuicEndpoint::Listen(const std::string& cert_file,
+    std::shared_ptr<QuicEndpoint> QuicEndpoint::Create(const std::string& cert_file,
                                                        const std::string& key_file,
                                                        uint16_t port,
                                                        AcceptFn on_accept)
     {
         auto endpoint =
-          std::shared_ptr<QuicEndpoint>(new QuicEndpoint(cert_file, key_file, port, true, std::move(on_accept)));
+          std::shared_ptr<QuicEndpoint>(new QuicEndpoint(cert_file, key_file, port, std::move(on_accept)));
         endpoint->StartThread();
         return endpoint;
     }
@@ -590,15 +582,11 @@ namespace moq::fabric {
         return 0;
     }
 
-    std::shared_ptr<QuicConnection> QuicEndpoint::Dial(const std::string& cert_file,
-                                                       const std::string& key_file,
-                                                       const std::string& host,
+    std::shared_ptr<QuicConnection> QuicEndpoint::Dial(const std::string& host,
                                                        uint16_t port,
                                                        QuicConnection::Handlers handlers)
     {
-        auto endpoint = std::shared_ptr<QuicEndpoint>(new QuicEndpoint(cert_file, key_file, 0, false, {}));
-        endpoint->StartThread();
-
+        auto endpoint = shared_from_this();
         sockaddr_storage address{};
         int is_name = 0;
         if (picoquic_get_server_address(host.c_str(), port, &address, &is_name) != 0 || address.ss_family == 0) {

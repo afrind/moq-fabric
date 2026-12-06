@@ -56,7 +56,7 @@ namespace moq::fabric {
 
         StatusValue Status();
 
-        /// Close the QUIC connection. Outbound sessions also stop their packet loop.
+        /// Close the QUIC connection.
         void Disconnect();
 
         /// Inbound only. The connection was accepted by the server endpoint.
