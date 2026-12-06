@@ -126,11 +126,11 @@ namespace moq::fabric {
     /**
      * @brief Application callbacks
      *
-     * @details The library runs these on its own threads. The application translates them into whatever
-     *      protocol it implements, such as MoQ. Every method has an empty default.
+     * @details The library runs these on its network thread. The application translates them into
+     *      whatever protocol it implements, such as MoQ. Every method has an empty default.
      *
-     *      SetDelegate(nullptr) before destroying the delegate. Callbacks already running may still
-     *      finish.
+     *      SetDelegate(nullptr) before destroying the delegate. No callback is running or starts after
+     *      it returns.
      */
     class Delegate
     {

@@ -56,7 +56,7 @@ Pass certificate and key paths in configuration. Do not embed that material in s
 moq::fabric::PeerManager peers(config);
 ```
 
-Construction starts the listener and dials every peer in `Config::peers`. Destruction stops the reconnect thread, drops sessions, and shuts down the endpoint.
+Construction starts the network thread, listens, and dials every peer in `Config::peers`. Destruction drops sessions and joins the network thread.
 
 `SetDelegate` registers the callback target. The library does not own it.
 
@@ -66,9 +66,9 @@ peers.SetDelegate(&app);
 peers.SetDelegate(nullptr);
 ```
 
-Call `SetDelegate(nullptr)` before the delegate is destroyed. A callback that has already started may still finish, so destroy the `PeerManager` before the delegate object. A practical order is: clear the delegate, destroy the manager, then destroy the delegate.
+Call `SetDelegate(nullptr)` before the delegate is destroyed. When it returns, no callback is running and none will start.
 
-`PeerManager` methods are called from the application thread. `Delegate` methods run on peering threads. `examples/producer.cc` calls `SendData` from `OnPeerSubscribe` and keeps sending while a subscriber remains. Protect any state the callback shares with other threads. Do not destroy the manager or the delegate from inside a callback.
+The fabric runs on one network thread that accepts and dials every peer from the listen port. `PeerManager` methods may be called from any thread. Methods without a result, such as `Subscribe` and `SendData`, are queued to the network thread and return at once. Methods with a result, such as `Peers` and `AddPeer`, wait for the network thread. `Delegate` methods run on the network thread, and they may call `PeerManager` methods directly. `examples/producer.cc` calls `SendData` from `OnPeerSubscribe` and keeps sending while a subscriber remains. Protect any state the callback shares with other threads. Do not destroy the manager or the delegate from inside a callback.
 
 Announcements and subscribes made before a session is up are stored and sent when that session finishes its handshake.
 
@@ -154,7 +154,7 @@ PeerAdminResult RestartPeer(const std::string& host, std::uint16_t port);
 
 `LocalNodeId()` is the numeric id assigned at startup. It does not change later. `FormatNodeId` prints a numeric id as `high.high:low.low`, four 16-bit fields of that value. `FormatNodeId(peers.LocalNodeId())` prints the hash of `node_id` in that form. The `node_id` string remains the contact label.
 
-`Config::peers` is dialed during construction. Those sessions advertise `node_metric`. `AddPeer`, `RemovePeer`, `RestartPeer`, and `SetPeerMetric` change the peer set and the per-session cost after startup. They run on the application thread, the same as the other `PeerManager` methods.
+`Config::peers` is dialed during construction. Those sessions advertise `node_metric`. `AddPeer`, `RemovePeer`, `RestartPeer`, and `SetPeerMetric` change the peer set and the per-session cost after startup. They wait for the network thread and return its result.
 
 An address is a host and a port. Brackets around an IPv6 host are removed before the address is stored. A hostname and an address that resolve to the same host match. Result text for an IPv6 host uses `[host]:port`.
 

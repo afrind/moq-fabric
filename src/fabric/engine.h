@@ -111,6 +111,9 @@ namespace moq::fabric {
         /// Numeric node id assigned from the configured node id. Immutable after construction.
         std::uint64_t LocalNodeId() const { return node_info_.id; }
 
+        /// The network thread. Every other method runs there.
+        Executor& GetExecutor() { return *executor_; }
+
         PeerAdminResult AddPeer(const std::string& host,
                                 std::uint16_t port,
                                 std::optional<std::uint64_t> metric = std::nullopt);

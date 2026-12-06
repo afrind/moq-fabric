@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -51,8 +52,7 @@ namespace moq::fabric {
     /**
      * @brief One QUIC connection
      *
-     * @details picoquic calls run on the endpoint network thread. Methods called from other threads
-     *      are posted there.
+     * @details Every method runs on the endpoint network thread.
      */
     class QuicConnection : public std::enable_shared_from_this<QuicConnection>
     {
@@ -71,12 +71,7 @@ namespace moq::fabric {
         uint64_t RttUs() const;
 
         void SetHandlers(Handlers handlers);
-        /// Run fn on this connection's packet thread. Another packet thread queues fn and returns.
-        /// Waiting there deadlocks when two sessions forward a new stream to each other.
-        void Invoke(std::function<void()> fn);
-        /// Queue fn on this connection's packet thread and return. Used to retry work that is
-        /// already running on that thread; Invoke would run it inline and recurse.
-        void Post(std::function<void()> fn);
+        /// Null when the connection is closed.
         std::shared_ptr<QuicStream> OpenBidirectional(uint8_t priority);
         std::shared_ptr<QuicStream> OpenUnidirectional(uint8_t priority);
         void Send(uint64_t stream_id, std::span<const uint8_t> data, bool fin);
@@ -100,10 +95,8 @@ namespace moq::fabric {
                             void* stream_ctx);
 
         int OnEvent(uint64_t stream_id, uint8_t* bytes, size_t length, picoquic_call_back_event_t event);
-        void Run(std::function<void()> fn);
-        // Runs inline on this connection's network thread. Otherwise queues the work and returns.
-        // Waiting here deadlocks when two relays forward to each other from their QUIC callbacks.
-        void Dispatch(std::function<void()> fn);
+        bool Usable() const;
+        std::shared_ptr<QuicStream> OpenStream(bool bidirectional, uint8_t priority);
 
         std::shared_ptr<QuicEndpoint> endpoint_;
         picoquic_cnx_t* cnx_{ nullptr };
@@ -131,7 +124,7 @@ namespace moq::fabric {
                                                     uint16_t port,
                                                     AcceptFn on_accept);
 
-        /// Throws when the host does not resolve.
+        /// Network thread only. Throws when the host does not resolve.
         std::shared_ptr<QuicConnection> Dial(const std::string& host, uint16_t port, QuicConnection::Handlers handlers);
 
         void Shutdown();
@@ -146,8 +139,9 @@ namespace moq::fabric {
         QuicEndpoint(std::string cert_file, std::string key_file, uint16_t port, AcceptFn on_accept);
 
         void StartThread();
-        void Post(std::function<void()> fn);
-        void Run(std::function<void()> fn);
+        /// Waits briefly for the loop to send the close of every closed connection.
+        void DrainCloses();
+        void NotifyClosesSent();
         std::shared_ptr<QuicConnection> Adopt(picoquic_cnx_t* cnx);
         void Release(uint64_t id);
 
@@ -171,8 +165,9 @@ namespace moq::fabric {
         picoquic_quic_t* quic_{ nullptr };
         picoquic_network_thread_ctx_t* thread_{ nullptr };
         picoquic_packet_loop_param_t loop_params_{};
-        bool active_{ false };
         Executor executor_;
+        /// Set by DrainCloses() and signaled from the loop after a send pass. Network thread only.
+        std::promise<void>* closes_sent_{ nullptr };
 
         std::mutex connections_mutex_;
         std::vector<std::pair<uint64_t, std::shared_ptr<QuicConnection>>> connections_;

@@ -108,9 +108,9 @@ namespace moq::fabric {
         void ForgetIngress(PeerSessionId peer_session_id);
 
         std::shared_ptr<QuicStream> CreateStream(uint8_t priority) const;
-        /// Run fn on this session's QUIC thread. Another session's packet thread queues fn and returns.
+        /// Runs fn now if the connection is usable.
         void OnConnectionThread(std::function<void()> fn) const;
-        /// Queue fn even when already on this session's QUIC thread.
+        /// Queues fn on the network thread if the connection is usable.
         void Defer(std::function<void()> fn) const;
 
         void CloseStream(const std::shared_ptr<QuicStream>& stream, StreamClose flag);

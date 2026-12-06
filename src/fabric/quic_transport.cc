@@ -7,9 +7,11 @@
 #include <picosocks.h>
 
 #include <atomic>
+#include <cassert>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <future>
 #include <random>
 #include <stdexcept>
 
@@ -23,7 +25,7 @@ namespace moq::fabric {
         // Windows socket must not idle the via out before that send is drained.
         constexpr uint64_t kIdleTimeoutMs = 20000;
         constexpr uint64_t kKeepAliveUs = 1000000;
-        thread_local bool tls_in_packet_loop = false;
+        constexpr auto kCloseDrain = std::chrono::milliseconds(250);
 
         bool IsBidirectional(uint64_t stream_id)
         {
@@ -67,197 +69,116 @@ namespace moq::fabric {
     {
     }
 
+    bool QuicConnection::Usable() const
+    {
+        if (cnx_ == nullptr || closing_) {
+            return false;
+        }
+        assert(endpoint_->OnNetworkThread());
+        return true;
+    }
+
     void QuicConnection::SetHandlers(Handlers handlers)
     {
         std::lock_guard lock(handler_mutex_);
         handlers_ = std::move(handlers);
     }
 
-    void QuicConnection::Run(std::function<void()> fn)
-    {
-        endpoint_->Run(std::move(fn));
-    }
-
     std::pair<std::string, uint16_t> QuicConnection::PeerAddress() const
     {
-        std::pair<std::string, uint16_t> result{ "", 0 };
-        auto self = const_cast<QuicConnection*>(this);
-        self->Run([this, &result] {
-            if (cnx_ == nullptr) {
-                return;
-            }
-            struct sockaddr* addr = nullptr;
-            picoquic_get_peer_addr(cnx_, &addr);
-            if (addr == nullptr) {
-                return;
-            }
-            char text[INET6_ADDRSTRLEN] = {};
-            if (addr->sa_family == AF_INET) {
-                const auto* in = reinterpret_cast<sockaddr_in*>(addr);
-                inet_ntop(AF_INET, &in->sin_addr, text, sizeof(text));
-                result = { text, ntohs(in->sin_port) };
-            } else if (addr->sa_family == AF_INET6) {
-                const auto* in6 = reinterpret_cast<sockaddr_in6*>(addr);
-                inet_ntop(AF_INET6, &in6->sin6_addr, text, sizeof(text));
-                result = { text, ntohs(in6->sin6_port) };
-            }
-        });
-        return result;
+        if (!Usable()) {
+            return { "", 0 };
+        }
+        struct sockaddr* addr = nullptr;
+        picoquic_get_peer_addr(cnx_, &addr);
+        if (addr == nullptr) {
+            return { "", 0 };
+        }
+        char text[INET6_ADDRSTRLEN] = {};
+        if (addr->sa_family == AF_INET) {
+            const auto* in = reinterpret_cast<sockaddr_in*>(addr);
+            inet_ntop(AF_INET, &in->sin_addr, text, sizeof(text));
+            return { text, ntohs(in->sin_port) };
+        }
+        if (addr->sa_family == AF_INET6) {
+            const auto* in6 = reinterpret_cast<sockaddr_in6*>(addr);
+            inet_ntop(AF_INET6, &in6->sin6_addr, text, sizeof(text));
+            return { text, ntohs(in6->sin6_port) };
+        }
+        return { "", 0 };
     }
 
     uint64_t QuicConnection::RttUs() const
     {
-        uint64_t rtt = 0;
-        auto self = const_cast<QuicConnection*>(this);
-        self->Run([this, &rtt] {
-            if (cnx_ != nullptr) {
-                rtt = picoquic_get_rtt(cnx_);
-            }
-        });
-        return rtt;
+        return Usable() ? picoquic_get_rtt(cnx_) : 0;
+    }
+
+    std::shared_ptr<QuicStream> QuicConnection::OpenStream(bool bidirectional, uint8_t priority)
+    {
+        if (!Usable()) {
+            return nullptr;
+        }
+        auto stream = std::make_shared<QuicStream>();
+        stream->bidirectional = bidirectional;
+        stream->id = picoquic_get_next_local_stream_id(cnx_, bidirectional ? 0 : 1);
+        picoquic_set_stream_priority(cnx_, stream->id, priority);
+        return stream;
     }
 
     std::shared_ptr<QuicStream> QuicConnection::OpenBidirectional(uint8_t priority)
     {
-        auto stream = std::make_shared<QuicStream>();
-        stream->bidirectional = true;
-        stream->id = UINT64_MAX;
-        Run([this, stream, priority] {
-            if (cnx_ == nullptr || closing_) {
-                return;
-            }
-            stream->id = picoquic_get_next_local_stream_id(cnx_, 0);
-            picoquic_set_stream_priority(cnx_, stream->id, priority);
-        });
-        if (stream->id == UINT64_MAX) {
-            return nullptr;
-        }
-        return stream;
+        return OpenStream(true, priority);
     }
 
     std::shared_ptr<QuicStream> QuicConnection::OpenUnidirectional(uint8_t priority)
     {
-        auto stream = std::make_shared<QuicStream>();
-        stream->id = UINT64_MAX;
-        Run([this, stream, priority] {
-            if (cnx_ == nullptr || closing_) {
-                return;
-            }
-            stream->id = picoquic_get_next_local_stream_id(cnx_, 1);
-            picoquic_set_stream_priority(cnx_, stream->id, priority);
-        });
-        if (stream->id == UINT64_MAX) {
-            return nullptr;
-        }
-        return stream;
-    }
-
-    void QuicConnection::Post(std::function<void()> fn)
-    {
-        if (!endpoint_ || !endpoint_->active_) {
-            return;
-        }
-        endpoint_->Post(std::move(fn));
-    }
-
-    void QuicConnection::Invoke(std::function<void()> fn)
-    {
-        if (!endpoint_ || !endpoint_->active_) {
-            return;
-        }
-        if (endpoint_->OnNetworkThread()) {
-            fn();
-            return;
-        }
-        // This thread is inside some other connection's packet loop. Post and return. Waiting
-        // for the target loop deadlocks when that loop is also waiting to open a stream here.
-        if (tls_in_packet_loop) {
-            endpoint_->Post(std::move(fn));
-            return;
-        }
-        Run(std::move(fn));
-    }
-
-    void QuicConnection::Dispatch(std::function<void()> fn)
-    {
-        if (!endpoint_ || !endpoint_->active_) {
-            return;
-        }
-        if (endpoint_->OnNetworkThread()) {
-            fn();
-            return;
-        }
-        endpoint_->Post(std::move(fn));
+        return OpenStream(false, priority);
     }
 
     void QuicConnection::Send(uint64_t stream_id, std::span<const uint8_t> data, bool fin)
     {
-        std::vector<uint8_t> bytes(data.begin(), data.end());
-        auto self = shared_from_this();
-        Dispatch([self, stream_id, bytes = std::move(bytes), fin] {
-            if (self->cnx_ == nullptr || self->closing_) {
-                return;
-            }
-            picoquic_add_to_stream(
-              self->cnx_, stream_id, bytes.empty() ? nullptr : bytes.data(), bytes.size(), fin ? 1 : 0);
-        });
+        if (Usable()) {
+            picoquic_add_to_stream(cnx_, stream_id, data.empty() ? nullptr : data.data(), data.size(), fin ? 1 : 0);
+        }
     }
 
     void QuicConnection::SendDatagram(std::span<const uint8_t> data)
     {
-        std::vector<uint8_t> bytes(data.begin(), data.end());
-        auto self = shared_from_this();
-        Dispatch([self, bytes = std::move(bytes)] {
-            if (self->cnx_ == nullptr || self->closing_ || bytes.empty()) {
-                return;
-            }
-            picoquic_queue_datagram_frame(self->cnx_, bytes.size(), bytes.data());
-        });
+        if (Usable() && !data.empty()) {
+            picoquic_queue_datagram_frame(cnx_, data.size(), data.data());
+        }
     }
 
     void QuicConnection::Reset(uint64_t stream_id)
     {
-        auto self = shared_from_this();
-        Dispatch([self, stream_id] {
-            if (self->cnx_ != nullptr && !self->closing_) {
-                picoquic_reset_stream(self->cnx_, stream_id, 0);
-            }
-        });
+        if (Usable()) {
+            picoquic_reset_stream(cnx_, stream_id, 0);
+        }
     }
 
     void QuicConnection::StopSending(uint64_t stream_id)
     {
-        auto self = shared_from_this();
-        Dispatch([self, stream_id] {
-            if (self->cnx_ != nullptr && !self->closing_) {
-                picoquic_stop_sending(self->cnx_, stream_id, 0);
-            }
-        });
+        if (Usable()) {
+            picoquic_stop_sending(cnx_, stream_id, 0);
+        }
     }
 
     void QuicConnection::Start()
     {
-        Run([this] {
-            if (cnx_ != nullptr && !closing_) {
-                picoquic_start_client_cnx(cnx_);
-            }
-        });
+        if (Usable()) {
+            picoquic_start_client_cnx(cnx_);
+        }
     }
 
     void QuicConnection::Close()
     {
-        Run([this] {
-            if (cnx_ == nullptr || closing_) {
-                return;
-            }
+        if (Usable()) {
             closing_ = true;
             picoquic_set_callback(cnx_, nullptr, nullptr);
             picoquic_close(cnx_, 0);
             cnx_ = nullptr;
-        });
-        if (endpoint_) {
-            endpoint_->Release(id_);
         }
+        endpoint_->Release(id_);
     }
 
     int QuicConnection::Callback(picoquic_cnx_t*,
@@ -268,7 +189,6 @@ namespace moq::fabric {
                                  void* callback_ctx,
                                  void*)
     {
-        tls_in_packet_loop = true;
         auto* self = static_cast<QuicConnection*>(callback_ctx);
         if (self == nullptr || self->closing_) {
             return 0;
@@ -391,7 +311,6 @@ namespace moq::fabric {
         picoquic_set_default_priority(quic_, 2);
         picoquic_set_default_datagram_priority(quic_, 1);
         ApplyTransportParameters(quic_);
-        active_ = true;
     }
 
     std::shared_ptr<QuicEndpoint> QuicEndpoint::Create(const std::string& cert_file,
@@ -433,7 +352,7 @@ namespace moq::fabric {
 
     void QuicEndpoint::Shutdown()
     {
-        active_ = false;
+        DrainCloses();
         executor_.Stop();
         if (thread_ != nullptr) {
             picoquic_delete_network_thread(thread_);
@@ -454,17 +373,34 @@ namespace moq::fabric {
         connections_.clear();
     }
 
-    void QuicEndpoint::Post(std::function<void()> fn)
+    void QuicEndpoint::DrainCloses()
     {
-        executor_.Post(std::move(fn));
-    }
-
-    void QuicEndpoint::Run(std::function<void()> fn)
-    {
-        if (!active_) {
+        if (thread_ == nullptr || OnNetworkThread()) {
             return;
         }
-        executor_.RunSync(std::move(fn));
+        std::promise<void> sent;
+        auto future = sent.get_future();
+        executor_.RunSync([&] {
+            closes_sent_ = &sent;
+            NotifyClosesSent();
+        });
+        future.wait_for(kCloseDrain);
+        executor_.RunSync([this] { closes_sent_ = nullptr; });
+    }
+
+    void QuicEndpoint::NotifyClosesSent()
+    {
+        if (closes_sent_ == nullptr) {
+            return;
+        }
+        // A closed connection stays in the disconnecting state until the loop sends its close.
+        for (auto* cnx = picoquic_get_first_cnx(quic_); cnx != nullptr; cnx = picoquic_get_next_cnx(cnx)) {
+            if (picoquic_get_cnx_state(cnx) == picoquic_state_disconnecting) {
+                return;
+            }
+        }
+        closes_sent_->set_value();
+        closes_sent_ = nullptr;
     }
 
     void QuicEndpoint::Release(uint64_t id)
@@ -505,7 +441,6 @@ namespace moq::fabric {
                                      void* callback_ctx,
                                      void*)
     {
-        tls_in_packet_loop = true;
         auto* endpoint = static_cast<QuicEndpoint*>(callback_ctx);
         if (endpoint == nullptr) {
             return 0;
@@ -523,7 +458,6 @@ namespace moq::fabric {
                                    void* callback_ctx,
                                    void* callback_arg)
     {
-        tls_in_packet_loop = true;
         auto* endpoint = static_cast<QuicEndpoint*>(callback_ctx);
         if (endpoint == nullptr) {
             return 0;
@@ -541,6 +475,9 @@ namespace moq::fabric {
         if (cb_mode == picoquic_packet_loop_wake_up || cb_mode == picoquic_packet_loop_after_receive ||
             cb_mode == picoquic_packet_loop_after_send || cb_mode == picoquic_packet_loop_time_check) {
             endpoint->executor_.RunReady();
+            if (cb_mode == picoquic_packet_loop_after_send) {
+                endpoint->NotifyClosesSent();
+            }
             if (cb_mode == picoquic_packet_loop_time_check && callback_arg != nullptr) {
                 auto* time_check = static_cast<packet_loop_time_check_arg_t*>(callback_arg);
                 if (const auto delay = endpoint->executor_.NextDelay();
@@ -556,7 +493,7 @@ namespace moq::fabric {
                                                        uint16_t port,
                                                        QuicConnection::Handlers handlers)
     {
-        auto endpoint = shared_from_this();
+        assert(OnNetworkThread());
         sockaddr_storage address{};
         int is_name = 0;
         if (picoquic_get_server_address(host.c_str(), port, &address, &is_name) != 0 || address.ss_family == 0) {
@@ -564,34 +501,29 @@ namespace moq::fabric {
         }
         const char* sni = is_name ? host.c_str() : "localhost";
 
-        std::shared_ptr<QuicConnection> connection;
+        picoquic_cnx_t* cnx = picoquic_create_cnx(quic_,
+                                                  picoquic_null_connection_id,
+                                                  picoquic_null_connection_id,
+                                                  reinterpret_cast<struct sockaddr*>(&address),
+                                                  picoquic_current_time(),
+                                                  0,
+                                                  sni,
+                                                  kAlpn,
+                                                  1);
+        if (cnx == nullptr) {
+            return nullptr;
+        }
 
-        endpoint->Run([&] {
-            picoquic_cnx_t* cnx = picoquic_create_cnx(endpoint->quic_,
-                                                      picoquic_null_connection_id,
-                                                      picoquic_null_connection_id,
-                                                      reinterpret_cast<struct sockaddr*>(&address),
-                                                      picoquic_current_time(),
-                                                      0,
-                                                      sni,
-                                                      kAlpn,
-                                                      1);
-            if (cnx == nullptr) {
-                return;
-            }
+        auto connection = std::shared_ptr<QuicConnection>(new QuicConnection(shared_from_this(), cnx, NextConnectionId()));
+        {
+            std::lock_guard lock(connections_mutex_);
+            connections_.emplace_back(connection->Id(), connection);
+        }
 
-            connection = std::shared_ptr<QuicConnection>(new QuicConnection(endpoint, cnx, NextConnectionId()));
-            {
-                std::lock_guard lock(endpoint->connections_mutex_);
-                endpoint->connections_.emplace_back(connection->Id(), connection);
-            }
-
-            connection->SetHandlers(handlers);
-            picoquic_set_callback(cnx, &QuicConnection::Callback, connection.get());
-            picoquic_enable_keep_alive(cnx, kKeepAliveUs);
-            picoquic_set_feedback_loss_notification(cnx, 1);
-        });
-
+        connection->SetHandlers(std::move(handlers));
+        picoquic_set_callback(cnx, &QuicConnection::Callback, connection.get());
+        picoquic_enable_keep_alive(cnx, kKeepAliveUs);
+        picoquic_set_feedback_loss_notification(cnx, 1);
         return connection;
     }
 
