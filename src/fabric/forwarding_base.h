@@ -28,6 +28,8 @@ namespace moq::fabric {
         std::uint64_t track_hash{ 0 };
         std::uint16_t epoch{ 0 };
         std::uint16_t seq{ 0 };
+
+        bool operator==(const SavedSubscribeSequence&) const = default;
     };
 
     /**

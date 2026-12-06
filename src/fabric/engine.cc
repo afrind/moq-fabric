@@ -1396,6 +1396,8 @@ namespace moq::fabric {
 
         if (not withdraw) {
             uint64_t update_ref = rand();
+            // Reported after the walk, so a callback into the peer manager cannot change subscribes_ under it.
+            std::vector<SubscribeInfo> to_notify;
 
             // TODO: change to not iterate over all subscribes to find a match
             for (const auto& [ftn, sub_map] : info_base_->subscribes_) {
@@ -1448,15 +1450,19 @@ namespace moq::fabric {
                             }
                         }
 
-                        if (auto* delegate = LoadDelegate()) {
-                            SPDLOG_LOGGER_INFO(LOGGER,
-                                               "Notifying delegate of subscribe fullname: {}",
-                                               sub_info.details.track_hash.track_fullname_hash);
-                            delegate->OnPeerSubscribe(ToTrackName(sub_info.track.name_space, sub_info.track.name),
-                                                      sub_info.details.track_hash.track_fullname_hash,
-                                                      ToParams(sub_info));
-                        }
+                        to_notify.push_back(sub_info);
                     }
+                }
+            }
+
+            for (const auto& sub_info : to_notify) {
+                if (auto* delegate = LoadDelegate()) {
+                    SPDLOG_LOGGER_INFO(LOGGER,
+                                       "Notifying delegate of subscribe fullname: {}",
+                                       sub_info.details.track_hash.track_fullname_hash);
+                    delegate->OnPeerSubscribe(ToTrackName(sub_info.track.name_space, sub_info.track.name),
+                                              sub_info.details.track_hash.track_fullname_hash,
+                                              ToParams(sub_info));
                 }
             }
         }
@@ -1970,6 +1976,7 @@ namespace moq::fabric {
             for (const auto& row : rows) {
                 info_base_->SeedSequence(row.track_hash, node_info_.id, row.seq, row.epoch);
             }
+            saved_sequences_ = rows;
         } catch (const std::exception&) {
             // A missing or unreadable sequence file starts the counter at zero.
         }
@@ -1981,14 +1988,16 @@ namespace moq::fabric {
             return;
         }
 
+        // Callers run on application threads and the check thread.
+        std::lock_guard lock(save_mutex_);
         try {
-            const auto path = SubscribeSequencePath(config_);
-            const auto rows = info_base_->SequencesFor(node_info_.id);
-            std::error_code ec;
-            if (rows.empty() && !std::filesystem::exists(path, ec)) {
+            auto rows = info_base_->SequencesFor(node_info_.id);
+            if (rows == saved_sequences_) {
                 return;
             }
-            SaveSubscribeSequenceFile(path, rows);
+            if (SaveSubscribeSequenceFile(SubscribeSequencePath(config_), rows)) {
+                saved_sequences_ = std::move(rows);
+            }
         } catch (const std::exception&) {
             // The in-memory sequence still works for this process.
         }
@@ -2603,8 +2612,8 @@ namespace moq::fabric {
                              StreamClose flag)
     {
         // Engine mutex first, then the forwarding tables. SnsReceived uses that same order.
-        std::lock_guard engine_lock(mutex_);
-        std::lock_guard ib_lock(info_base_->mutex_);
+        std::unique_lock engine_lock(mutex_);
+        std::unique_lock ib_lock(info_base_->mutex_);
 
         // A purge of this session must not close the stream again after this callback.
         info_base_->ForgetLocalStream(peer_session_id, stream_id);
@@ -2612,15 +2621,11 @@ namespace moq::fabric {
         // Close all egress peer streams related to the ingress stream close
         auto it = info_base_->peer_fib_.find({ peer_session_id, sns });
         std::vector<PeerSessionId> finished_drains;
+        bool notify_delegate = false;
         if (it != info_base_->peer_fib_.end()) {
             for (auto& [out_peer_sess_id, entry] : it->second) {
                 if (out_peer_sess_id == 0) {
-                    // Client manager
-                    if (auto* delegate = LoadDelegate()) {
-                        delegate->OnPeerStreamClosed(
-                          peer_session_id, track_fullname_hash, stream_id, flag == StreamClose::kReset);
-                    }
-
+                    notify_delegate = true;
                     continue;
                 }
                 const auto stream_key = IngressStreamKey(stream_id);
@@ -2642,6 +2647,13 @@ namespace moq::fabric {
 
         for (const auto egress_id : finished_drains) {
             ReleaseDrainedPeerEgress(peer_session_id, sns, egress_id);
+        }
+
+        // After the table walk and the locks, so a callback into the peer manager is safe.
+        ib_lock.unlock();
+        engine_lock.unlock();
+        if (auto* delegate = LoadDelegate(); delegate != nullptr && notify_delegate) {
+            delegate->OnPeerStreamClosed(peer_session_id, track_fullname_hash, stream_id, flag == StreamClose::kReset);
         }
     }
 
