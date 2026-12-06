@@ -121,6 +121,7 @@ endif()
 add_library(moq-fabric STATIC
     src/peer_manager.cc
     src/fabric/engine.cc
+    src/fabric/executor.cc
     src/fabric/peer_session.cc
     src/fabric/quic_transport.cc
     src/fabric/forwarding_base.cc

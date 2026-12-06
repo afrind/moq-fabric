@@ -168,7 +168,7 @@ peers.SetDelegate(nullptr);
 
 `Config::node_type` is copied into the node information advertised on each session. The library forwards announces, subscribes, and objects for `kEdge`, `kVia`, and `kStub` alike. The type tells peers the role. [relay-protocol.md](relay-protocol.md) describes that behavior.
 
-`check_interval_ms` is set to `2000`, the shortest interval the library accepts. Disconnected peers are dialed again on that interval. Shutdown waits about half of it for the check thread.
+`check_interval_ms` is set to `2000`, the shortest interval the library accepts. Disconnected peers are dialed again on that interval.
 
 ## moq_fabric_producer
 
