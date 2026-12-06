@@ -400,7 +400,7 @@ namespace moq::fabric {
         if (!IsUsable()) {
             return;
         }
-        connection_->Invoke(std::move(fn));
+        fn();
     }
 
     void PeerSession::Defer(std::function<void()> fn) const
@@ -408,7 +408,7 @@ namespace moq::fabric {
         if (!IsUsable()) {
             return;
         }
-        connection_->Post(std::move(fn));
+        manager_.executor_->Post(std::move(fn));
     }
 
     void PeerSession::CloseStream(const std::shared_ptr<QuicStream>& stream, StreamClose flag)

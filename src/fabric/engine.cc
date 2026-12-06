@@ -18,6 +18,7 @@
 #endif
 
 #include <algorithm>
+#include <cassert>
 #include <cctype>
 #include <chrono>
 #include <filesystem>
@@ -674,8 +675,6 @@ namespace moq::fabric {
                                  SendFlags eflags,
                                  int open_attempts)
     {
-        // Opening a QUIC stream waits on that connection's packet thread. The forwarding lock cannot
-        // be held across that wait: the other thread takes the same lock from its own callback.
         struct Step
         {
             bool to_delegate{ false };
@@ -820,9 +819,6 @@ namespace moq::fabric {
             if (!session) {
                 continue;
             }
-            // Opening the egress stream has to run on that connection's packet thread. Doing it
-            // from the ingress thread and waiting deadlocks when the egress thread is forwarding
-            // the other direction back here.
             session->OnConnectionThread([this,
                                           peer_session_id,
                                           data_header,
@@ -869,10 +865,8 @@ namespace moq::fabric {
                         step.session->CloseStream(discard, StreamClose::kReset);
                     }
                     if (step.stream == nullptr) {
-                        // The connection went away while this open was waiting on its thread.
-                        // Keep the original object so the next subscribe refresh sends it.
-                        // A live egress retries on a later turn; this callback is already on the
-                        // packet thread, so posting (not invoking) avoids running the retry inline.
+                        // The stream did not open. Keep the original object so the next subscribe
+                        // refresh sends it. A live egress also retries after this call returns.
                         try {
                             if (auto ingress = GetPeerSession(peer_session_id)) {
                                 ingress->StashPending(PeerSession::PendingData{
@@ -983,7 +977,6 @@ namespace moq::fabric {
                           std::shared_ptr<const std::vector<uint8_t>> data,
                           int open_attempts)
     {
-        // Same rule as ForwardPeerData: CreateStream waits on the peer connection's packet thread.
         struct Outgoing
         {
             std::shared_ptr<PeerSession> session;
@@ -1502,11 +1495,10 @@ namespace moq::fabric {
         executor_->Post([this] {
             sequence_timer_ = executor_->Schedule(CheckInterval() / 2, [this] { CheckSequences(); });
             peer_timer_ = executor_->Schedule(CheckInterval(), [this] { CheckPeers(); });
+            for (const auto& [host, port] : config_.peers) {
+                CreatePeerSession(host, port);
+            }
         });
-
-        for (const auto& [host, port] : config_.peers) {
-            CreatePeerSession(host, port);
-        }
     }
 
     void Engine::SetDelegate(Delegate* delegate)
@@ -1516,32 +1508,32 @@ namespace moq::fabric {
 
     Engine::~Engine()
     {
-        stop_ = true;
-
+        // Shutdown joins the network thread, so the engine cannot be destroyed from a callback.
+        assert(!executor_->InLoopThread());
         SPDLOG_LOGGER_INFO(LOGGER, "Closing peer manager threads");
 
+        // Callbacks keep a session alive and can run after the map releases it. Close every
+        // connection while this engine is still intact for them.
         executor_->RunSync([this] {
+            stop_ = true;
             executor_->Cancel(sequence_timer_);
             executor_->Cancel(peer_timer_);
+
+            std::vector<std::shared_ptr<PeerSession>> sessions;
+            sessions.reserve(client_peer_sessions_.size() + server_peer_sessions_.size());
+            for (const auto& [_, sess] : client_peer_sessions_) {
+                sessions.push_back(sess);
+            }
+            for (const auto& [_, sess] : server_peer_sessions_) {
+                sessions.push_back(sess);
+            }
+            for (const auto& sess : sessions) {
+                sess->Disconnect();
+            }
+
+            client_peer_sessions_.clear();
+            server_peer_sessions_.clear();
         });
-
-        // Callbacks keep a session alive and can run after the map releases it. Close every
-        // connection and stop the packet loop while this engine is still intact for them.
-        std::vector<std::shared_ptr<PeerSession>> sessions;
-        sessions.reserve(client_peer_sessions_.size() + server_peer_sessions_.size());
-        for (const auto& [_, sess] : client_peer_sessions_) {
-            sessions.push_back(sess);
-        }
-        for (const auto& [_, sess] : server_peer_sessions_) {
-            sessions.push_back(sess);
-        }
-        for (const auto& sess : sessions) {
-            sess->Disconnect();
-        }
-
-        client_peer_sessions_.clear();
-        server_peer_sessions_.clear();
-        sessions.clear();
 
         if (endpoint_ != nullptr) {
             endpoint_->Shutdown();
@@ -1713,8 +1705,6 @@ namespace moq::fabric {
         }
 
         // A datagram can pass the control stream. Replay anything that arrived before this SNS.
-        // ForwardPeerData may wait on another connection's packet thread to open a stream, so both
-        // locks have to be released first. Holding them across that wait stalls the other thread.
         auto pending = peer_session.TakePending(sns.id);
         ib_lock.unlock();
         engine_lock.unlock();
@@ -1992,7 +1982,6 @@ namespace moq::fabric {
             return;
         }
 
-        // Callers run on application threads and the network thread.
         std::lock_guard lock(save_mutex_);
         try {
             auto rows = info_base_->SequencesFor(node_info_.id);
@@ -2168,8 +2157,6 @@ namespace moq::fabric {
             }
         }
 
-        // Count forwarding entries before Snapshot(). RttUs waits on the QUIC thread, which also
-        // takes the forwarding lock.
         const auto forwarding = info_base_->ForwardingCountsBySession();
 
         std::vector<PeerSnapshot> peers;

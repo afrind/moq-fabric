@@ -17,12 +17,15 @@ namespace moq::fabric {
      *      objects. The application does not use a MoQ session. It calls the methods below to publish
      *      interest, and implements Delegate to learn what peers want.
      *
-     *      Methods are safe to call from the application thread. Delegate methods run on peering threads.
+     *      The fabric runs on one network thread. Methods are safe to call from any thread. Methods
+     *      without a result are queued to that thread. Methods with a result wait for it. Delegate
+     *      methods run on the network thread and may call these methods directly.
      */
     class PeerManager
     {
       public:
         explicit PeerManager(const Config& config);
+        /// Joins the network thread, so it must not run inside a Delegate callback.
         ~PeerManager();
 
         PeerManager(const PeerManager&) = delete;
