@@ -13,7 +13,6 @@
 #include <filesystem>
 #include <functional>
 #include <map>
-#include <mutex>
 #include <optional>
 #include <set>
 #include <unordered_map>
@@ -445,9 +444,6 @@ namespace moq::fabric {
 
         /// Ingress streams delivered locally, by session id then stream id. The value is the track hash.
         std::map<PeerSessionId, std::map<std::uint64_t, std::uint64_t>> local_streams_;
-        // Recursive so a callback on the network thread can re-enter while a forwarding update holds it.
-        // Two relays on one node run on different QUIC threads and both update these tables.
-        mutable std::recursive_mutex mutex_;
 
       private:
         struct SubscribeSeqRecord
@@ -473,9 +469,6 @@ namespace moq::fabric {
         void UnindexAnnouncePrefix(const AnnounceInfo& announce_info);
 
         static std::vector<std::size_t> PrefixHashNamespaceTuples(const NameSpace& name_space);
-        void NoteSourceUnreachableUnlocked(NodeIdValueType source, std::chrono::steady_clock::time_point now);
-        void NoteSourceReachableUnlocked(NodeIdValueType source);
-        void ExpireSubscribeSequencesUnlocked(std::chrono::steady_clock::time_point now);
 
         NodeIdValueType local_node_id_{ 0 };
         std::map<std::pair<std::uint64_t, NodeIdValueType>, SubscribeSeqRecord> subscribe_seq_;

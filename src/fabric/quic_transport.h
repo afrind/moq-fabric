@@ -6,10 +6,8 @@
 #include <functional>
 #include <future>
 #include <memory>
-#include <mutex>
 #include <span>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -104,7 +102,6 @@ namespace moq::fabric {
         Handlers handlers_;
         bool closing_{ false };
         bool closed_notified_{ false };
-        mutable std::mutex handler_mutex_;
     };
 
     /**
@@ -169,8 +166,9 @@ namespace moq::fabric {
         /// Set by DrainCloses() and signaled from the loop after a send pass. Network thread only.
         std::promise<void>* closes_sent_{ nullptr };
 
-        std::mutex connections_mutex_;
         std::vector<std::pair<uint64_t, std::shared_ptr<QuicConnection>>> connections_;
+        /// The engine uses this id as the session id.
+        uint64_t next_connection_id_{ 1 };
     };
 
 } // namespace moq::fabric

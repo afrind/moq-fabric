@@ -4,15 +4,12 @@
 
 #include <moq/fabric/types.h>
 
-#include <atomic>
 #include <limits>
 #include <map>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <set>
 #include <span>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -143,7 +140,7 @@ namespace moq::fabric {
         void UpdateSessionMetric(const std::shared_ptr<PeerSession>& session, std::uint64_t metric);
         /// Run path selection again after a session metric changes and move subscribers whose next hop changed.
         void RecomputeBestPaths();
-        /// Caller holds mutex_. Sends stored nodes, appending this session's path metric.
+        /// Sends stored nodes, appending this session's path metric.
         void SendKnownNodes(PeerSession& peer_session);
 
         struct LocatedPeer
@@ -168,8 +165,7 @@ namespace moq::fabric {
         /**
          * @brief Point new streams for one subscriber node at the peer now selected as best
          *
-         * @details Caller does not hold the forwarding lock. Streams already open stay on the peer
-         *      that opened them until they end.
+         * @details Streams already open stay on the peer that opened them until they end.
          */
         void MoveSubscriberToBest(NodeIdValueType node_id);
 
@@ -184,9 +180,8 @@ namespace moq::fabric {
             std::shared_ptr<const std::vector<uint8_t>> data;
         };
 
-        /// Caller holds info_base_->mutex_.
         void HoldPublish(std::uint64_t track_hash, HeldPublish publish);
-        /// Send objects held for these tracks. Takes and releases the forwarding lock.
+        /// Send objects held for these tracks.
         void ReplayHeldPublishes(const std::vector<std::uint64_t>& tracks);
         void MoveClientTrack(std::uint64_t track_hash,
                              NodeIdValueType node_id,
@@ -206,15 +201,11 @@ namespace moq::fabric {
         /// Tell the delegate that streams delivered from a purged session will not close on their own.
         void ClosePurgedStreams(PeerSessionId session_id, const ForwardingBase::SessionPurge& purged);
 
-        Delegate* LoadDelegate() const { return delegate_.load(std::memory_order_acquire); }
-
         bool stop_{ false };
         /// New subgroups skipped because every egress was drained or the stream open failed.
-        /// Touched only while info_base_->mutex_ is held.
         std::map<std::uint64_t, std::vector<HeldPublish>> held_publish_;
-        std::mutex mutex_;
         std::shared_ptr<ForwardingBase> info_base_;
-        std::atomic<Delegate*> delegate_{ nullptr };
+        Delegate* delegate_{ nullptr };
         Config config_;
         NodeInfo node_info_;
 
@@ -242,8 +233,6 @@ namespace moq::fabric {
         Executor::TimerId peer_timer_{};
         /// What the sequence file holds.
         std::vector<SavedSubscribeSequence> saved_sequences_;
-        /// Serializes sequence saves. Held across the file write, so it is not the forwarding lock.
-        std::mutex save_mutex_;
     };
 
 } // namespace moq::fabric
