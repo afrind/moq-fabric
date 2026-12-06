@@ -50,11 +50,6 @@ namespace moq::fabric {
 
         connection->SetHandlers({});
         connection->Close();
-        // A dial owns its packet loop. Stop it before this session, and the engine it calls, go away.
-        // Accepted sessions share the server loop, which the engine stops after every session is closed.
-        if (!is_inbound_) {
-            connection->StopEndpoint();
-        }
     }
 
     QuicConnection::Handlers PeerSession::Handlers()
@@ -219,8 +214,10 @@ namespace moq::fabric {
         rx_pending_.clear();
 
         try {
-            connection_ = QuicEndpoint::Dial(
-              config_.tls_cert_filename, config_.tls_key_filename, peer_host_, peer_port_, Handlers());
+            if (!manager_.endpoint_) {
+                throw std::runtime_error("fabric endpoint is not running");
+            }
+            connection_ = manager_.endpoint_->Dial(peer_host_, peer_port_, Handlers());
         } catch (const std::exception& e) {
             SPDLOG_LOGGER_ERROR(LOGGER, "Failed to connect to peer {}:{} ({})", peer_host_, peer_port_, e.what());
             status_ = StatusValue::kDisconnected;

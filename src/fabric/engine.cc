@@ -1494,12 +1494,12 @@ namespace moq::fabric {
         info_base_->SetLocalNode(node_info_.id);
         LoadSubscribeSequences();
 
-        check_thr_ = std::thread(&Engine::CheckThread, this, static_cast<int>(config_.check_interval_ms));
+        endpoint_ = QuicEndpoint::Create(config_.tls_cert_filename,
+                                         config_.tls_key_filename,
+                                         config_.listen_port,
+                                         [this](const auto& connection) { NewPeerConnection(connection); });
 
-        server_endpoint_ = QuicEndpoint::Listen(config_.tls_cert_filename,
-                                                config_.tls_key_filename,
-                                                config_.listen_port,
-                                                [this](const auto& connection) { NewPeerConnection(connection); });
+        check_thr_ = std::thread(&Engine::CheckThread, this, static_cast<int>(config_.check_interval_ms));
 
         for (const auto& [host, port] : config_.peers) {
             CreatePeerSession(host, port);
@@ -1521,8 +1521,8 @@ namespace moq::fabric {
         if (check_thr_.joinable())
             check_thr_.join();
 
-        // Callbacks keep a session alive and can run after the map releases it. Disconnect joins
-        // outbound packet loops first, while this engine is still intact for those callbacks.
+        // Callbacks keep a session alive and can run after the map releases it. Close every
+        // connection and stop the packet loop while this engine is still intact for them.
         std::vector<std::shared_ptr<PeerSession>> sessions;
         sessions.reserve(client_peer_sessions_.size() + server_peer_sessions_.size());
         for (const auto& [_, sess] : client_peer_sessions_) {
@@ -1539,9 +1539,9 @@ namespace moq::fabric {
         server_peer_sessions_.clear();
         sessions.clear();
 
-        if (server_endpoint_ != nullptr) {
-            server_endpoint_->Shutdown();
-            server_endpoint_.reset();
+        if (endpoint_ != nullptr) {
+            endpoint_->Shutdown();
+            endpoint_.reset();
         }
 
         SPDLOG_LOGGER_INFO(LOGGER, "Closed peer manager stopped");
