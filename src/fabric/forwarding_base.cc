@@ -2,11 +2,13 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 #include "forwarding_base.h"
+#include "helper_thread.h"
 #include "name.h"
 
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <utility>
 
 namespace moq::fabric {
@@ -937,40 +939,22 @@ namespace moq::fabric {
         return counts;
     }
 
+    std::string FormatSubscribeSequenceFile(const std::vector<SavedSubscribeSequence>& rows)
+    {
+        const auto now =
+          std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
+            .count();
+        std::ostringstream out;
+        out << "2 " << now << '\n';
+        for (const auto& row : rows) {
+            out << row.track_hash << ' ' << row.epoch << ' ' << row.seq << '\n';
+        }
+        return out.str();
+    }
+
     bool SaveSubscribeSequenceFile(const std::filesystem::path& path, const std::vector<SavedSubscribeSequence>& rows)
     {
-        std::error_code ec;
-        if (const auto parent = path.parent_path(); !parent.empty()) {
-            std::filesystem::create_directories(parent, ec);
-        }
-
-        const auto temporary = std::filesystem::path(path.string() + ".tmp");
-        {
-            std::ofstream out(temporary, std::ios::trunc);
-            if (!out) {
-                return false;
-            }
-
-            const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
-                               std::chrono::system_clock::now().time_since_epoch())
-                               .count();
-            out << "2 " << now << '\n';
-            for (const auto& row : rows) {
-                out << row.track_hash << ' ' << row.epoch << ' ' << row.seq << '\n';
-            }
-            out.close();
-            if (!out) {
-                std::filesystem::remove(temporary, ec);
-                return false;
-            }
-        }
-
-        std::filesystem::rename(temporary, path, ec);
-        if (ec) {
-            std::filesystem::remove(temporary, ec);
-            return false;
-        }
-        return true;
+        return ReplaceFile(path, FormatSubscribeSequenceFile(rows));
     }
 
     std::vector<SavedSubscribeSequence> LoadSubscribeSequenceFile(const std::filesystem::path& path)

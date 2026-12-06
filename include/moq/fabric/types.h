@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: BSD-2-Clause
 #pragma once
 
+#include <moq/fabric/services.h>
+
 #include <spdlog/spdlog.h>
 
 #include <cstdint>
@@ -121,6 +123,10 @@ namespace moq::fabric {
         bool debug{ false };
 
         std::shared_ptr<spdlog::logger> logger;
+
+        /// File writes run here, off the network thread. When unset, the library runs them on a
+        /// helper thread.
+        std::shared_ptr<FileWriter> file_writer;
     };
 
     /**

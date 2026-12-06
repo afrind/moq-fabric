@@ -1357,6 +1357,60 @@ TEST_CASE("No data callbacks arrive after SetDelegate(nullptr) settles")
     CHECK(counter.data == settled);
 }
 
+TEST_CASE("Subscribe sequences are saved through the configured file writer")
+{
+    class RecordingWriter : public FileWriter
+    {
+      public:
+        void Write(std::filesystem::path path, std::string contents, std::function<void(bool ok)> done) override
+        {
+            {
+                std::lock_guard lock(mu);
+                writes.emplace_back(std::move(path), std::move(contents));
+            }
+            cv.notify_all();
+            done(true);
+        }
+
+        bool WaitContaining(const std::string& text, std::chrono::milliseconds timeout)
+        {
+            std::unique_lock lock(mu);
+            return cv.wait_for(lock, timeout, [&] {
+                for (const auto& [_, contents] : writes) {
+                    if (contents.find(text) != std::string::npos) {
+                        return true;
+                    }
+                }
+                return false;
+            });
+        }
+
+        std::mutex mu;
+        std::condition_variable cv;
+        std::vector<std::pair<std::filesystem::path, std::string>> writes;
+    };
+
+    const TestIdentity identity;
+    auto writer = std::make_shared<RecordingWriter>();
+
+    Config config;
+    config.node_id = "edge-writer";
+    config.listen_port = EphemeralPort();
+    config.tls_cert_filename = identity.cert();
+    config.tls_key_filename = identity.key();
+    config.check_interval_ms = 2000;
+    config.file_writer = writer;
+    PeerManager node(config);
+
+    const auto track = MakeTrack("elsewhere", "object");
+    SubscribeParams params;
+    params.forward = 1;
+    node.Subscribe(track, params);
+
+    const auto hash = std::to_string(PeerManager::HashTrack(track));
+    CHECK(writer->WaitContaining(hash, kWait));
+}
+
 TEST_CASE("Five relays in a full mesh deliver every track to every node")
 {
     const TestIdentity identity;

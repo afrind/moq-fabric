@@ -477,7 +477,8 @@ namespace moq::fabric {
         std::map<std::uint64_t, std::map<NodeIdValueType, AnnounceCarriers>> announce_carriers_;
     };
 
-    /// Writes track hashes, epochs, and sequence numbers. The file holds no credentials and no certificate.
+    /// Track hashes, epochs, and sequence numbers. The file holds no credentials and no certificate.
+    std::string FormatSubscribeSequenceFile(const std::vector<SavedSubscribeSequence>& rows);
     bool SaveSubscribeSequenceFile(const std::filesystem::path& path,
                                    const std::vector<SavedSubscribeSequence>& rows);
 

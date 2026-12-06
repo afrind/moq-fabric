@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024 Cisco Systems
 // SPDX-License-Identifier: BSD-2-Clause
 #include "engine.h"
+#include "helper_thread.h"
 #include "name.h"
 #include "version.h"
 
@@ -1470,6 +1471,11 @@ namespace moq::fabric {
         info_base_->SetLocalNode(node_info_.id);
         LoadSubscribeSequences();
 
+        file_writer_ = config_.file_writer;
+        if (!file_writer_) {
+            file_writer_ = std::make_shared<HelperThread>();
+        }
+
         endpoint_ = QuicEndpoint::Create(config_.tls_cert_filename,
                                          config_.tls_key_filename,
                                          config_.listen_port,
@@ -1517,6 +1523,10 @@ namespace moq::fabric {
             client_peer_sessions_.clear();
             server_peer_sessions_.clear();
         });
+
+        // Joins the default helper after its queued writes. Their results are dropped once the
+        // endpoint stops.
+        file_writer_.reset();
 
         if (endpoint_ != nullptr) {
             endpoint_->Shutdown();
@@ -1955,17 +1965,22 @@ namespace moq::fabric {
             return;
         }
 
-        try {
-            auto rows = info_base_->SequencesFor(node_info_.id);
-            if (rows == saved_sequences_) {
-                return;
-            }
-            if (SaveSubscribeSequenceFile(SubscribeSequencePath(config_), rows)) {
-                saved_sequences_ = std::move(rows);
-            }
-        } catch (const std::exception&) {
-            // The in-memory sequence still works for this process.
+        auto rows = info_base_->SequencesFor(node_info_.id);
+        if (sequence_write_pending_ || rows == saved_sequences_) {
+            return;
         }
+
+        // Recorded before the write finishes. A failed write clears it so the next check retries.
+        sequence_write_pending_ = true;
+        saved_sequences_ = rows;
+        file_writer_->Write(SubscribeSequencePath(config_),
+                            FormatSubscribeSequenceFile(rows),
+                            OnNetworkThread(std::function<void(bool)>([this](bool ok) {
+                                sequence_write_pending_ = false;
+                                if (!ok) {
+                                    saved_sequences_.reset();
+                                }
+                            })));
     }
 
     void Engine::RelayLiveSubscribe(PeerSessionId from, SubscribeInfo& subscribe_info)
