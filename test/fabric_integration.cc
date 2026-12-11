@@ -28,6 +28,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -351,6 +352,13 @@ namespace {
         /// Calls Subscribe from inside OnPeerTrack for every track a peer announces.
         void SubscribeFromCallback() { app_.subscribe_on_track = true; }
 
+        /// Calls Subscribe for `track` from inside OnPeerSubscribe.
+        void SubscribeFromSubscribeCallback(const TrackName& track)
+        {
+            std::lock_guard lock(app_.mu);
+            app_.subscribe_on_subscribe = track;
+        }
+
         /// Calls Peers() from inside OnPeerUp and OnPeerStreamClosed.
         void SnapshotFromCallback() { app_.snapshot_on_up = true; }
 
@@ -596,6 +604,7 @@ namespace {
             std::vector<TrackName> tracks;
             std::map<std::uint64_t, int> subscribes;
             std::atomic<bool> subscribe_on_track{ false };
+            std::optional<TrackName> subscribe_on_subscribe;
             std::atomic<bool> snapshot_on_up{ false };
             int callback_snapshots{ 0 };
             int stream_closed_snapshots{ 0 };
@@ -651,6 +660,7 @@ namespace {
             {
                 std::vector<uint8_t> payload;
                 bool send = false;
+                std::optional<TrackName> follow;
                 {
                     std::lock_guard lock(mu);
                     ++subscribes[track_hash];
@@ -658,11 +668,15 @@ namespace {
                         payload = it->second;
                         send = true;
                     }
+                    follow = subscribe_on_subscribe;
                 }
 
                 if (send && peers != nullptr) {
                     auto bytes = std::make_shared<std::vector<uint8_t>>(std::move(payload));
                     peers->SendData(track_hash, 10, 1000, DataType::kDatagram, 1, 0, std::move(bytes));
+                }
+                if (follow && peers != nullptr) {
+                    peers->Subscribe(*follow, SubscribeParams{});
                 }
                 cv.notify_all();
             }
@@ -1283,6 +1297,44 @@ TEST_CASE("Application threads call the peer manager while the peer restarts")
     REQUIRE_MESSAGE(right.WaitConnectedTo("edge-left", PeerOrigin::kDialed, kWait),
                     "right did not reconnect after the restarts stopped");
     CHECK(SendUntilReceived(right, left, right_hash, 1000000, "after-churn"));
+}
+
+TEST_CASE("A subscribe callback and an application thread both save subscribe sequences")
+{
+    // Each Announce reports the stored remote subscribe to OnPeerSubscribe under the forwarding lock.
+    // That callback subscribes and saves the sequence file. Another thread does the same at once.
+    const TestIdentity identity;
+
+    Relay publisher("edge-pub", NodeType::kEdge, {}, identity);
+    Relay subscriber("edge-sub", NodeType::kEdge, { { "127.0.0.1", publisher.port() } }, identity);
+
+    const auto track = MakeTrack("edge-pub", "live");
+    const auto hash = PeerManager::HashTrack(track);
+    subscriber.Subscribe(track);
+    REQUIRE(publisher.WaitSubscribeCount(hash, 1, kWait));
+    publisher.SubscribeFromSubscribeCallback(MakeTrack("edge-pub-up", "callback"));
+
+    std::atomic<int> announces{ 0 };
+    std::atomic<int> subscribes{ 0 };
+    Repeat announcer(
+      [&](int) {
+          publisher.node().Announce(track, Announcement::kTrack, Encoding::kMoqt18);
+          ++announces;
+      },
+      std::chrono::milliseconds(0));
+    Repeat app(
+      [&](int i) {
+          publisher.Subscribe(MakeTrack("edge-pub-up", std::to_string(i % 16)));
+          ++subscribes;
+      },
+      std::chrono::milliseconds(1));
+    std::this_thread::sleep_for(std::chrono::seconds(3));
+
+    const int announces_before = announces;
+    const int subscribes_before = subscribes;
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    REQUIRE_MESSAGE(announces > announces_before, "Announce stopped returning");
+    REQUIRE_MESSAGE(subscribes > subscribes_before, "Subscribe stopped returning");
 }
 
 TEST_CASE("Destroying a relay with a dial that cannot connect returns promptly")
